@@ -1,0 +1,5 @@
+out/
+*.o
+*.dSYM/
+*.zip
+.DS_Store
