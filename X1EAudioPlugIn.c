@@ -2,10 +2,13 @@
 /*
  * X1EAudioPlugIn.c — Lenovo Yoga Slim 7x (X1E80100) CoreAudio AudioServerPlugIn
  *
- * 在 sqlsec/Snapdragon-Hackintosh 原版 X1EAudioPlugIn.c 基础上，合入移植自
- * mccding/Snapdragon8Elite-Hackintosh (PianoMicNS) 的 RNNoise 实时降噪管线：
- *   - 设备 1 (kDevice=2)  : "Yoga Slim 7x Audio"（原有 4 扬声器 + 原始双麦，默认与行为不变）
- *   - 设备 2 (kNsDevice=7): "Yoga Slim 7x Mic (Noise Reduced)"（单声道 48 kHz RNNoise 降噪输入）
+ * 在 sqlsec/Snapdragon-Hackintosh 原版 X1EAudioPlugIn.c 基础上，合体融合：
+ *   1) 输出通路（路线 1）：4 通道 LR4 高低音独立分频 + 扬声器 EQ + 软膝 DRC + 声场拓宽
+ *      + 4 通道砖墙限幅 + /Library/Preferences/com.x1e.audio.dsp.json 1 秒无锁热切换
+ *      + 双向兼容 4ch 内核握手（out4ch=1 直传 / 旧内核自动降级 2ch）；
+ *   2) 输入通路（移植自 PianoMicNS）：RNNoise AI 实时降噪管线与读写分离引用计数：
+ *      - 设备 1 (kDevice=2)  : "Yoga Slim 7x Audio"（4 扬声器分频输出 + 原始双麦）
+ *      - 设备 2 (kNsDevice=7): "Yoga Slim 7x Mic (Noise Reduced)"（单声道 48 kHz RNNoise 降噪输入）
  *
  * 两个设备共享唯一的 X1EAudioUserClient 连接，并在用户态维护输出/输入分方向引用计数，
  * 避免触发内核 X1EAudioUserClient::clientClose() 清零 halWant 导致误停扬声器。
@@ -13,6 +16,7 @@
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <fcntl.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <math.h>
@@ -22,8 +26,11 @@
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "X1EAudioAbi.h"
+#include "X1EAudioDsp.h"
 #include "X1EMicNsCore.h"
 
 enum {
@@ -75,9 +82,142 @@ static atomic_uint gNsUsers  = 0;
 /* 原设备 (kDevice) 状态 */
 static Float32  gVolume            = 0.50f; /* 保守默认输出音量 */
 static Boolean  gMuted             = false;
+static Boolean  gOut4Ch            = false; /* true=已与内核握手开启 4 通道直传 [LW, LT, RW, RT] */
 static Float64  gHostTicksPerFrame = 0.0;
 static uint64_t gZeroOrigin        = 0;
 static uint64_t gZeroSeed          = 0;
+
+/* 输出 4 通道 DSP 无锁双缓冲配置与状态 */
+static X1EDspConfig gDspCfgSlot[2];
+static atomic_uint  gDspCfgIdx      = 0u;
+static atomic_uint  gDspCfgGen      = 1u;
+static X1EDspState  gDsp;
+static Boolean      gDspInited      = false;
+#ifndef X1E_MICNS_TEST_IO
+static atomic_bool  gWatcherStarted = false;
+#endif
+static Boolean      gHasLastOutTime = false;
+static uint64_t     gLastOutEndTime = 0ULL;
+
+/* 优先读取免密码共享路径 /Users/Shared/X1EAudio/dsp.json，回退系统级 /Library/Preferences/com.x1e.audio.dsp.json */
+static const char *resolveDspConfigPath(struct stat *out_st) {
+    struct stat st;
+    if (stat(X1E_DSP_USER_CONFIG_PATH, &st) == 0) {
+        if (out_st) *out_st = st;
+        return X1E_DSP_USER_CONFIG_PATH;
+    }
+    if (stat(X1E_DSP_CONFIG_PATH, &st) == 0) {
+        if (out_st) *out_st = st;
+        return X1E_DSP_CONFIG_PATH;
+    }
+    return NULL;
+}
+
+static bool loadDspConfigFile(X1EDspConfig *out_cfg) {
+    const char *path = resolveDspConfigPath(NULL);
+    if (!path) return false;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    char buf[16384];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = '\0';
+    return x1e_dsp_parse_json(buf, (size_t)n, out_cfg);
+}
+
+#ifndef X1E_MICNS_TEST_IO
+static void publishDspConfig(const X1EDspConfig *cfg) {
+    const uint32_t cur  = atomic_load_explicit(&gDspCfgIdx, memory_order_relaxed) & 1u;
+    const uint32_t next = cur ^ 1u;
+    gDspCfgSlot[next] = *cfg;
+    atomic_store_explicit(&gDspCfgIdx, next, memory_order_release);
+    atomic_fetch_add_explicit(&gDspCfgGen, 1u, memory_order_release);
+}
+
+static void *dspConfigWatcherThread(void *arg) {
+    (void)arg;
+    const char *last_path = NULL;
+    time_t last_sec  = 0;
+    long   last_nsec = 0;
+    off_t  last_size = -1;
+    ino_t  last_ino  = 0;
+
+    struct stat st;
+    const char *init_path = resolveDspConfigPath(&st);
+    if (init_path) {
+        last_path = init_path;
+        last_sec  = st.st_mtimespec.tv_sec;
+        last_nsec = st.st_mtimespec.tv_nsec;
+        last_size = st.st_size;
+        last_ino  = st.st_ino;
+    }
+
+    for (;;) {
+        usleep(150000u); /* 每 150 ms 轻量化轮询配置文件，实现仿 SoundSource 实时丝滑热切换 */
+        const char *cur_path = resolveDspConfigPath(&st);
+        if (cur_path) {
+            if (cur_path != last_path ||
+                st.st_mtimespec.tv_sec  != last_sec ||
+                st.st_mtimespec.tv_nsec != last_nsec ||
+                st.st_size              != last_size ||
+                st.st_ino               != last_ino) {
+                last_path = cur_path;
+                last_sec  = st.st_mtimespec.tv_sec;
+                last_nsec = st.st_mtimespec.tv_nsec;
+                last_size = st.st_size;
+                last_ino  = st.st_ino;
+                X1EDspConfig parsed;
+                if (loadDspConfigFile(&parsed)) {
+                    publishDspConfig(&parsed);
+                    os_log(gLog ? gLog : OS_LOG_DEFAULT,
+                           "X1EAudioHAL: 150ms 热加载 DSP 配置成功 (preset=%u bypass=%u xover=%.0fHz solo=%d)",
+                           parsed.preset_id, parsed.bypass, parsed.crossover_hz, (int)parsed.solo_channel);
+                }
+            }
+        } else if (last_path != NULL) {
+            last_path = NULL;
+            last_sec  = 0;
+            last_nsec = 0;
+            last_size = -1;
+            last_ino  = 0;
+            X1EDspConfig def;
+            x1e_dsp_preset_config(&def, X1E_DSP_PRESET_MACBOOK);
+            publishDspConfig(&def);
+            os_log(gLog ? gLog : OS_LOG_DEFAULT, "X1EAudioHAL: DSP 配置文件已移除，恢复默认 macbook 预设");
+        }
+    }
+    return NULL;
+}
+#endif
+
+static void ensureDspInit(void) {
+    if (!gDspInited) {
+        X1EDspConfig initCfg;
+        if (!loadDspConfigFile(&initCfg)) {
+            x1e_dsp_preset_config(&initCfg, X1E_DSP_PRESET_MACBOOK);
+        }
+        gDspCfgSlot[0] = initCfg;
+        gDspCfgSlot[1] = initCfg;
+        atomic_store_explicit(&gDspCfgIdx, 0u, memory_order_release);
+        atomic_store_explicit(&gDspCfgGen, 1u, memory_order_release);
+        x1e_dsp_init(&gDsp, (double)kRate, &initCfg);
+        gDspInited = true;
+    }
+#ifndef X1E_MICNS_TEST_IO
+    bool expected = false;
+    if (atomic_compare_exchange_strong(&gWatcherStarted, &expected, true)) {
+        pthread_t th;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&th, &attr, dspConfigWatcherThread, NULL) != 0) {
+            atomic_store(&gWatcherStarted, false);
+        }
+        pthread_attr_destroy(&attr);
+    }
+#endif
+}
 
 /* 降噪设备 (kNsDevice) 状态 */
 static X1eMicNs    gNsCore;
@@ -135,10 +275,12 @@ static int connectService(void) {
 static kern_return_t callSel(uint32_t selector) {
     if (selector < 4u) x1e_test_sel_counts[selector]++;
     switch (selector) {
-    case X1EAudioStartOutput: x1e_test_hal_want |= 1u; break;
-    case X1EAudioStopOutput:  x1e_test_hal_want &= ~1u; break;
-    case X1EAudioStartInput:  x1e_test_hal_want |= 2u; break;
-    case X1EAudioStopInput:   x1e_test_hal_want &= ~2u; break;
+    case X1EAudioStartOutput:  x1e_test_hal_want |= 1u; break;
+    case X1EAudioStopOutput:   x1e_test_hal_want &= ~1u; break;
+    case X1EAudioStartInput:   x1e_test_hal_want |= 2u; break;
+    case X1EAudioStopInput:    x1e_test_hal_want &= ~2u; break;
+    case X1EAudioEnableOut4Ch: gOut4Ch = true; break;
+    case X1EAudioDisableOut4Ch:gOut4Ch = false; break;
     default: return KERN_INVALID_ARGUMENT;
     }
     return KERN_SUCCESS;
@@ -195,6 +337,13 @@ static int connectService(void) {
     gOut     = (int16_t *)out;
     gIn      = (int16_t *)in;
     gControl = c;
+    /* 双向兼容握手：若内核宣告支持 4 通道输出共享环，则自动启用真 4ch 直传 */
+    gOut4Ch = false;
+    if ((c->reserved0 & X1E_AUDIO_CAP_OUT4CH) != 0u) {
+        if (IOConnectCallScalarMethod(gConnect, X1EAudioEnableOut4Ch, NULL, 0, NULL, NULL) == KERN_SUCCESS) {
+            gOut4Ch = true;
+        }
+    }
     if (c->ticks_per_frame_q32) {
         gHostTicksPerFrame = (Float64)c->ticks_per_frame_q32 / 4294967296.0;
     }
@@ -202,8 +351,8 @@ static int connectService(void) {
     diag->loads += 1;
     diag->volume_milli = (uint32_t)(gVolume * 1000.0f);
     os_log(gLog ? gLog : OS_LOG_DEFAULT,
-           "X1EAudioHAL: 已连接 X1EAudio (rate=%u out=%u in=%u state=0x%x tpf=%.3f)",
-           c->rate, c->out_channels, c->in_channels, c->state, gHostTicksPerFrame);
+           "X1EAudioHAL: 已连接 X1EAudio (rate=%u out=%u in=%u state=0x%x out4ch=%u tpf=%.3f)",
+           c->rate, c->out_channels, c->in_channels, c->state, gOut4Ch ? 1u : 0u, gHostTicksPerFrame);
     return 0;
 }
 
@@ -317,6 +466,7 @@ static OSStatus Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRe
     (void)d;
     gHost = host;
     pthread_mutex_lock(&gLock);
+    ensureDspInit();
     const int rc = connectService();
     if (!gNsCoreInited) {
         const X1eMicMixMode mode = resolveMixMode();
@@ -324,8 +474,9 @@ static OSStatus Initialize(AudioServerPlugInDriverRef d, AudioServerPlugInHostRe
     }
     pthread_mutex_unlock(&gLock);
     os_log(gLog ? gLog : OS_LOG_DEFAULT,
-           "X1EAudioHAL: Initialize 完成 (service=%{public}s, RNNoise=%{public}s, mix=%d)",
+           "X1EAudioHAL: Initialize 完成 (service=%{public}s, out4ch=%u, RNNoise=%{public}s, mix=%d)",
            rc == 0 ? "connected" : "deferred",
+           gOut4Ch ? 1u : 0u,
            gNsCoreInited > 0 ? "ready" : "passthrough",
            (int)gNsCore.mix_mode);
     return 0;
@@ -758,7 +909,11 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
         const unsigned rawPrev = atomic_load(&gRawUsers);
         const unsigned nsPrev  = atomic_load(&gNsUsers);
         if (rawPrev == 0u) {
+            ensureDspInit();
+            gHasLastOutTime = false;
             const uint32_t st = gControl->state;
+            /* 每次开启输出前重申 4ch 握手，防止 killall coreaudiod 时旧进程延迟 clientClose() 误清零内核 out4chActive */
+            if (gOut4Ch) (void)callSel(X1EAudioEnableOut4Ch);
             if (st & X1EAudioOutputReady) (void)callSel(X1EAudioStartOutput);
             /* 仅当降噪麦尚未开启输入采集时触发 StartInput */
             if (nsPrev == 0u && (st & X1EAudioInputReady)) (void)callSel(X1EAudioStartInput);
@@ -897,11 +1052,12 @@ static OSStatus BeginIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, 
     return 0;
 }
 
-static inline int16_t floatToS16(Float32 v) {
-    v *= 32767.0f;
-    if (v >  32767.0f) return  32767;
-    if (v < -32768.0f) return -32768;
-    return (int16_t)v;
+/* 有符号 16 位饱和累加（支持多客户端在同一采样窗口无损混音，不互相覆盖丢音） */
+static inline int16_t satAddS16(int16_t a, int16_t b) {
+    int32_t s = (int32_t)a + (int32_t)b;
+    if (s >  32767) return  32767;
+    if (s < -32768) return -32768;
+    return (int16_t)s;
 }
 
 /* 按样本时间索引填充降噪输出环 [gNsProducedEnd, end)，保证多客户端读取同一时间窗口一致 */
@@ -976,19 +1132,66 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         const Float32 *src = (const Float32 *)mainBuf;
         uint64_t t = (uint64_t)info->mOutputTime.mSampleTime;
         const Float32 g = outputGain();
-        Float32 peak = 0.0f;
-        for (UInt32 i = 0; i < frames; ++i, ++t) {
-            const Float32 l = src[2u * i]      * g;
-            const Float32 r = src[2u * i + 1u] * g;
-            const Float32 al = fabsf(l), ar = fabsf(r);
-            if (al > peak) peak = al;
-            if (ar > peak) peak = ar;
-            int16_t *dst = gOut + 2u * (t % X1E_AUDIO_RING_FRAMES);
-            dst[0] = floatToS16((Float32)dst[0] / 32767.0f + l);
-            dst[1] = floatToS16((Float32)dst[1] / 32767.0f + r);
+
+        /* 无锁检查热更新配置版本号（仅 1 次 atomic acquire） */
+        const uint32_t gen = atomic_load_explicit(&gDspCfgGen, memory_order_acquire);
+        if (gen != gDsp.applied_gen) {
+            const uint32_t idx = atomic_load_explicit(&gDspCfgIdx, memory_order_acquire) & 1u;
+            const X1EDspConfig cfg = gDspCfgSlot[idx];
+            x1e_dsp_apply_config(&gDsp, &cfg, gen);
+        } else if (!gHasLastOutTime || t < gLastOutEndTime || (t - gLastOutEndTime) > 4800ULL) {
+            /* 仅在首次启动或发生 >100 ms 流跳变/重启时重置滤波器并 5 ms 淡入，避免微小时间抖动误触发破音 */
+            x1e_dsp_reset_state(&gDsp);
         }
+
+        /* 固定栈缓冲 128 帧分块执行双精度 DSP（实时线程零堆分配、零锁） */
+        const UInt32 kChunk = 128u;
+        int16_t tmp4[128u * 4u];
+        int16_t tmp2[128u * 2u];
+        UInt32 done = 0u;
+        Float32 peak = 0.0f;
+        Float32 chPeak[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+
+        while (done < frames) {
+            const UInt32 n = (frames - done > kChunk) ? kChunk : (frames - done);
+            if (gOut4Ch) {
+                x1e_dsp_process_4ch(&gDsp, src + 2u * done, n, g, tmp4);
+                for (UInt32 i = 0; i < n; ++i) {
+                    int16_t *dst = gOut + 4u * ((t + i) % X1E_AUDIO_RING_FRAMES);
+                    dst[0] = satAddS16(dst[0], tmp4[4u * i + 0u]);
+                    dst[1] = satAddS16(dst[1], tmp4[4u * i + 1u]);
+                    dst[2] = satAddS16(dst[2], tmp4[4u * i + 2u]);
+                    dst[3] = satAddS16(dst[3], tmp4[4u * i + 3u]);
+                }
+            } else {
+                /* 连接到旧内核时的 2ch 降级模式 */
+                x1e_dsp_process_2ch_fallback(&gDsp, src + 2u * done, n, g, tmp2);
+                for (UInt32 i = 0; i < n; ++i) {
+                    int16_t *dst = gOut + 2u * ((t + i) % X1E_AUDIO_RING_FRAMES);
+                    dst[0] = satAddS16(dst[0], tmp2[2u * i + 0u]);
+                    dst[1] = satAddS16(dst[1], tmp2[2u * i + 1u]);
+                }
+            }
+            for (uint32_t c = 0; c < 4u; ++c) {
+                if (gDsp.ch_peak[c] > chPeak[c]) chPeak[c] = gDsp.ch_peak[c];
+                if (gDsp.ch_peak[c] > peak) peak = gDsp.ch_peak[c];
+            }
+            done += n;
+            t += n;
+        }
+
+        gHasLastOutTime = true;
+        gLastOutEndTime = t;
+
         const uint32_t pk = (uint32_t)(fminf(peak, 1.0f) * 32767.0f);
         if (pk > diag->mix_peak) diag->mix_peak = pk;
+        diag->dsp_active       = gDsp.cfg.bypass ? 0u : (gOut4Ch ? 1u : 2u);
+        diag->dsp_preset_id    = gDsp.cfg.preset_id;
+        diag->dsp_cfg_gen      = gDsp.applied_gen;
+        diag->dsp_limiter_hits = gDsp.limiter_hits;
+        for (uint32_t c = 0; c < 4u; ++c) {
+            diag->dsp_ch_peak[c] = (uint32_t)(fminf(chPeak[c], 1.0f) * 32767.0f);
+        }
         diag->writes += 1;
         diag->frames_total += frames;
         if (t > gControl->out_written) gControl->out_written = t;

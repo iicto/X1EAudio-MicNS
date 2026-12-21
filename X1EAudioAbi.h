@@ -13,12 +13,22 @@
 #define X1E_AUDIO_VERSION       1u
 #define X1E_AUDIO_RATE          48000u
 #define X1E_AUDIO_OUT_CHANNELS  2u
+#define X1E_AUDIO_OUT4CH_CHANNELS 4u
 #define X1E_AUDIO_IN_CHANNELS   2u
 #define X1E_AUDIO_PERIOD_FRAMES 480u         /* 10 ms */
 #define X1E_AUDIO_RING_FRAMES   65536u       /* 1.365 s */
 
 enum { X1EAudioMemoryControl = 0, X1EAudioMemoryOutput = 1, X1EAudioMemoryInput = 2 };
-enum { X1EAudioStartOutput = 0, X1EAudioStopOutput = 1, X1EAudioStartInput = 2, X1EAudioStopInput = 3 };
+enum {
+    X1EAudioStartOutput = 0,
+    X1EAudioStopOutput = 1,
+    X1EAudioStartInput = 2,
+    X1EAudioStopInput = 3,
+    X1EAudioEnableOut4Ch = 4,  /* 握手切换输出共享环为 4 通道 [LW, LT, RW, RT] 直传 */
+    X1EAudioDisableOut4Ch = 5  /* 切回默认 2 通道兼容模式 */
+};
+/* 内核能力标志（存放于 X1EAudioControl.reserved0，保持 ABI v1 双向兼容） */
+#define X1E_AUDIO_CAP_OUT4CH    (1u << 0)
 enum {
     X1EAudioOutputRunning = 1u << 0,
     X1EAudioInputRunning  = 1u << 1,
@@ -61,6 +71,12 @@ typedef struct {
     volatile uint32_t io_period, io_computation, io_constraint;
     volatile uint32_t host_clock;
     volatile int32_t  host_clock_result;
+    /* 用户态 4 通道 DSP 引擎实时遥测（位于控制页尾部预留空间） */
+    volatile uint32_t dsp_active;       /* 1=4ch DSP 生效, 2=2ch 降级 DSP, 0=直通 */
+    volatile uint32_t dsp_preset_id;    /* 当前预设编号 */
+    volatile uint32_t dsp_cfg_gen;      /* 热加载配置版本号 */
+    volatile uint32_t dsp_limiter_hits; /* 砖墙限幅器累计触发次数 */
+    volatile uint32_t dsp_ch_peak[4];   /* 4 通道各自峰值 [LW, LT, RW, RT] (0..32767) */
 } X1EAudioDiag;
 
 #endif

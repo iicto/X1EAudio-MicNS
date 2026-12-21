@@ -1,71 +1,80 @@
-# X1EAudio-MicNS
+# X1EAudio-MicNS (v2.1.0 · 四扬声器 DSP V2.1 + RNNoise 降噪麦合体版)
 
-为 **Lenovo Yoga Slim 7x (83ED / Snapdragon X Elite X1E-78-100)** 黑苹果（macOS 27.3）打造的 **RNNoise 实时降噪麦克风 CoreAudio HAL 驱动插件**。
+为 **Lenovo Yoga Slim 7x (`83ED` / Snapdragon X Elite `X1E-78-100` · 4 颗高通 WSA8845 智能功放)** 黑苹果（macOS 27.3）打造的 **全链路高保真音频核心驱动套件**。
 
-本项目将 [mccding/Snapdragon8Elite-Hackintosh](https://github.com/mccding/Snapdragon8Elite-Hackintosh) 的 `PianoMicNS` 降噪核心（`RNNoise`，48 kHz / 10 ms 帧块）移植并合入 [sqlsec/Snapdragon-Hackintosh](https://github.com/sqlsec/Snapdragon-Hackintosh) 的 `X1EAudio.driver`，以**单插件双设备**架构实现：
+v2.1.0 将 **4 通道 Linkwitz-Riley 主动分频声学引擎（DSP V2.1）** 与 **RNNoise 实时 AI 降噪麦克风** 合体封装于单一 `X1EAudio.driver` CoreAudio HAL 插件中，搭配 [iicto/X1EControlBar v1.6.0](https://github.com/iicto/X1EControlBar) 的仿 SoundSource 菜单栏「音效工坊」实现 **0.15 秒免密码热切换**：
 
-- **零内核改动 / 零 Kernel Collection 重编**：用户态热部署，5 秒无痛回滚。
-- **零并发冲突**：单一插件复用唯一 `X1EAudioUserClient` 连接并在用户态维护输出/输入分方向引用计数，避免触发内核 `clientClose()` 清零 `halWant` 误停扬声器。
-- **保留原有默认设备**：原有 `Yoga Slim 7x Audio`（4 扬声器 + 原始双麦）保持默认不变，额外暴露独立输入设备 **`Yoga Slim 7x Mic (Noise Reduced)`**（48 kHz 单声道 Float32，固定延迟 70 ms）。
+- **四扬声器 4 通道独立分频与声学校准（DSP V2.1）**：
+  - 4 阶 Linkwitz-Riley (`LR4`) 精准高低音分频（`1850–2050 Hz`）+ 次低音保护高通（`90–108 Hz`），实机物理槽位映射 `[1, 0, 3, 2]`（`WSA0/2 dev1 = 高音`，`WSA0/2 dev2 = 低音`）；
+  - **心理声学虚拟低音**：二/三次非线性谐波合成，突破轻薄本微型扬声器物理下潜瓶颈；
+  - **高低音双段独立防抽吸 DRC**：低音鼓点绝不压暗高音细节，彻底解决传统宽带压缩发闷/高音偏冲问题；
+  - **10 段 ISO 图形均衡器 (`31 Hz – 16 kHz`) + 音量联动动态等响度 + 低频居中中高频宽声场**；
+  - **2 ms 预读零毛刺真峰值限幅器**：100% 系统音量下零削波、零拍边破音；
+  - **13 套精心声学校准预设 + 150 ms 免密码热加载**：直接监听 `/Users/Shared/X1EAudio/dsp.json`，支持命令行 `x1e-audio-dsp` 与 `X1EControlBar v1.6.0` 图形界面无感实时调音。
+- **RNNoise 实时 AI 降噪麦克风（保留零冲突双设备架构）**：
+  - 单一插件复用唯一 `X1EAudioUserClient` 连接并在用户态维护输出/输入分方向引用计数，避免误停扬声器；
+  - 原有 `Yoga Slim 7x Audio` 保持默认输出，独立暴露 **`Yoga Slim 7x Mic (Noise Reduced)`**（48 kHz 单声道 Float32，固定延迟 70 ms）。
+- **配套内核硬件功放解封（`iicto/Snapdragon-Hackintosh`）**：
+  - 修正 WSA8845 `DRE_CTL_1 (0x34B1)` 反相增益编码，开机默认物理模拟推力从 `-6.0 dB (0x12)` 安全解封至 **低音 `+3.0 dB (0x0C)` / 高音 `0.0 dB (0x0E)`**，并提供 `debug.x1e_audio_woofer_pa_db`（红线上限 `+9.0 dB`）与 `debug.x1e_audio_tweeter_pa_db`（红线上限 `+3.0 dB`）实时调参接口。
 
-## 实测表现
+## 实测与自动化门禁表现
 
-在 Yoga Slim 7x（macOS 27.3 `26C60`）实机连续录音 123 秒与宿主机单测结果：
-
-- **粉红噪声抑制（单测）**：`34.2 dB`（静音零输出、无 NaN/Inf）
-- **实机单块 RNNoise 推理耗时**：平均 `258.4 µs`（峰值 `990.6 µs`，单核 CPU 占用 `2.58%`）
-- **实机连续交付**：`5,911,552` 帧（12,320 块），`missing = 0`，`drops = 0`，`repeats = 0`
-- **并发防误杀**：原设备播放/运行期间启停降噪麦，回调全程稳定 `94 次/秒` 无中断
+- **DSP V2.1 声学单测（ASan + UBSan, `-Wall -Wextra -Werror`）**：7/7 全绿
+  - LR4 分频叠加误差 `-0.05 dB`；70 Hz 虚拟低音谐波补回 `+10.33 dB`；双段 DRC 低音对高音抽吸偏差 `0.000 dB`；10 段 GEQ 1 kHz `+6 dB` 实测 `+6.00 dB`；2 ms 预读限幅 `+15 dBFS` 稳锁 `31604/32767`；14 套预设切换与连续拖滑块无爆音顿挫。
+- **RNNoise 降噪麦（Yoga 实机 + 宿主机单测）**：5/5 全绿
+  - 粉红噪声抑制 `34.2 dB`；实机单块推理均值 `258.4 µs`（单核占用 `2.58%`）；连续交付 `5,911,552` 帧零丢帧。
 
 ## 目录结构
 
 | 文件 / 目录 | 说明 |
 | :--- | :--- |
-| `X1EAudioAbi.h` | 内核 `X1EAudio` 共享内存环 ABI 定义 |
-| `X1EMicNsCore.h` / `X1EMicNsCore.c` | 适配 `X1EAudio` 65536 帧双声道输入环的 RNNoise 降噪状态机（支持 4 种双麦下混与写指针跳变自动重锚） |
-| `X1EAudioPlugIn.c` | 双设备 CoreAudio `AudioServerPlugIn` 实现与分方向引用计数 |
+| `X1EAudioAbi.h` | 内核 `X1EAudio` 共享内存环与 4 通道 ABI 定义 |
+| `X1EAudioDsp.h` / `X1EAudioDsp.c` | DSP V2.1 四扬声器声学引擎（LR4 分频、虚拟低音、双段 DRC、10 段 GEQ、等响度、2 ms 预读限幅、13 套预设、150 ms 热加载） |
+| `X1EMicNsCore.h` / `X1EMicNsCore.c` | 适配 `X1EAudio` 双声道输入环的 RNNoise 降噪状态机 |
+| `X1EAudioPlugIn.c` | 双设备 CoreAudio `AudioServerPlugIn` 实现（4 通道 DSP 输出 + RNNoise 降噪麦 + 分方向引用计数） |
+| `x1e-audio-dsp.py` | 命令行实时调音与硬件诊断工具（安装至 `/usr/local/bin/x1e-audio-dsp`） |
 | `Info.plist` | CoreAudio HAL 插件清单（`com.x1e.audio.hal`） |
 | `third_party/rnnoise/` | 上游 Xiph RNNoise 源码（BSD-3-Clause） |
-| `tests/x1e_micns_host.c` | 宿主机全链路单测（下混、环回绕、降噪、±200 ppm 漂移、跳变重锚、并发引用计数） |
-| `tests/x1e_audio_probe.c` | Yoga 7X 实机 CoreAudio 设备与并发验证探针 |
-| `build-x1e-audio-ns.sh` | 一键单测 + 交叉编译通用胖包（`arm64e + arm64`）与薄 `arm64e` 包 + 签名门禁 |
-| `deploy-to-yoga.sh` | 通过 SSH 备份原版、热部署新驱动及一键回滚脚本 |
+| `tests/test_audio_dsp.c` | DSP V2.1 全链路 ASan/UBSan 声学单测（7 项门禁） |
+| `tests/x1e_micns_host.c` | RNNoise 与双设备并发防误杀单测（5 项门禁） |
+| `docs/Yoga_Slim_7x_音频优化与排障维护手册.md` | Yoga Slim 7x 音频优化、合盖唤醒排障与调音完整中文维护手册 |
+| `build-x1e-audio-ns.sh` | 一键全套单测 + 交叉编译通用胖包（`arm64e + arm64`）与薄 `arm64e` 包 + 签名门禁 |
+| `deploy-to-yoga.sh` | 通过 SSH 备份原版、热部署驱动与 `x1e-audio-dsp` CLI 及一键回滚脚本 |
 
 ## 快速构建与部署
 
-### 1. 本机单测与交叉编译（任意 macOS + Xcode CLT）
+### 1. 本机全套单测与交叉编译（任意 macOS + Xcode CLT）
 
 ```bash
 bash build-x1e-audio-ns.sh
 ```
 
 构建完成后产出：
-- `out/X1EAudio.driver`：通用胖包（`arm64 + arm64e`，默认部署，适用于带 `amfi_get_out_of_my_way=1` 的 Yoga 7X）
+- `out/X1EAudio.driver`：通用胖包（`arm64 + arm64e`，默认部署）
 - `out/thin-arm64e/X1EAudio.driver`：薄 `arm64e` 切片（供严格 TrustCache 模式提取 CDHash 使用）
 
 ### 2. 热部署到 Yoga Slim 7x
 
-也可直接从 [Releases](../../releases) 下载预编译的 `X1EAudio.driver.zip` 解压至 `out/` 后运行：
+也可直接从 [Releases](../../releases) 下载预编译的 `X1EAudio-v2.1.0-driver.zip` 解压至 `out/` 后运行：
 
 ```bash
-# 备份原版驱动并热部署（自动重启 coreaudiod）
+# 备份原版驱动，热部署合体驱动 + /usr/local/bin/x1e-audio-dsp 并重启 coreaudiod
 bash deploy-to-yoga.sh <用户名>@<Yoga_IP>
 
 # 如有异常，一键秒级回滚原版驱动
 bash deploy-to-yoga.sh <用户名>@<Yoga_IP> --rollback
 ```
 
-### 3. 查看实时降噪日志
+### 3. 实时切预设与查看状态
 
-在 Yoga 7X 终端执行：
+推荐使用菜单栏控制台 [iicto/X1EControlBar v1.6.0](https://github.com/iicto/X1EControlBar) 的「音效工坊」可视化免密实时调音，也可用命令行工具：
 
 ```bash
-/usr/bin/log show --style compact --last 2m --predicate 'subsystem == "com.x1e.audio.hal"'
+/usr/local/bin/x1e-audio-dsp status
+/usr/local/bin/x1e-audio-dsp preset macbook   # 切换预设：macbook / music / cinema / voice / bass / night / bypass 等
 ```
 
-### 双麦下混模式说明
-
-默认采用左右双麦平均下混（`X1E_MIC_MIX_AVG`）。如需针对单麦或反相场景调优，可在编译 `X1EAudioPlugIn.c` 时传入 `-DX1E_MICNS_DEFAULT_MIX=X1E_MIC_MIX_CH0`（可选 `X1E_MIC_MIX_AVG` / `X1E_MIC_MIX_CH0` / `X1E_MIC_MIX_CH1` / `X1E_MIC_MIX_DIFF`）。
+详细声学原理、硬件功放反相编码表与排障流程见 [docs/Yoga_Slim_7x_音频优化与排障维护手册.md](docs/Yoga_Slim_7x_音频优化与排障维护手册.md)。
 
 ## 致谢与协议
 
