@@ -85,6 +85,50 @@ static void reset_rnnoise_state(X1eMicNs *m) {
     if (m->st) prime_rnnoise(m->st);
 }
 
+static inline float micns_clampf(float v, float lo, float hi) {
+    if (!isfinite(v)) return lo;
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+/* 柔和软限幅：0.85 以内完全线性无染色，超出平滑压缩封顶于 0.99 防止硬削波爆音 */
+static inline float micns_soft_limit(float x) {
+    const float knee = 0.85f;
+    const float head = 0.14f;
+    const float ax = fabsf(x);
+    if (ax <= knee) return x;
+    const float y = knee + head * tanhf((ax - knee) / head);
+    return (x >= 0.0f) ? y : -y;
+}
+
+static void micns_init_default_params(X1eMicNs *m) {
+    m->ns_enable       = m->bypass ? 0 : 1;
+    m->ns_strength     = 1.0f;
+    m->gain_db         = 0.0f;
+    m->gain_lin        = 1.0f;
+    m->smooth_gain     = 1.0f;
+    m->vad_gate        = 0;
+    m->mute            = 0;
+    m->gate_gain       = 1.0f;
+    m->vad_hold_blocks = 0u;
+    m->applied_gen     = 0u;
+}
+
+void x1e_micns_apply_params(X1eMicNs *m, const X1eMicNsParams *p, uint32_t gen) {
+    if (!m || !p) return;
+    m->ns_enable   = (m->bypass == 0 && p->ns_enable != 0) ? 1 : 0;
+    m->ns_strength = micns_clampf(p->ns_strength, 0.0f, 1.0f);
+    m->gain_db     = micns_clampf(p->gain_db, -6.0f, 18.0f);
+    m->gain_lin    = powf(10.0f, m->gain_db * 0.05f);
+    m->vad_gate    = p->vad_gate ? 1 : 0;
+    m->mute        = p->mute ? 1 : 0;
+    if ((uint32_t)p->mix_mode <= (uint32_t)X1E_MIC_MIX_DIFF) {
+        m->mix_mode = p->mix_mode;
+    }
+    m->applied_gen = gen;
+}
+
 int x1e_micns_init(X1eMicNs *m, const X1EAudioControl *ctl, const int16_t *in_ring,
                    int bypass, X1eMicMixMode mix_mode, uint64_t (*ticks)(void)) {
     if (!m) return -1;
@@ -94,6 +138,7 @@ int x1e_micns_init(X1eMicNs *m, const X1EAudioControl *ctl, const int16_t *in_ri
     m->bypass = bypass;
     m->mix_mode = mix_mode;
     m->ticks = ticks;
+    micns_init_default_params(m);
     reset_rnnoise_state(m);
     return (bypass || m->st) ? 0 : -1;
 }
@@ -113,6 +158,13 @@ int x1e_micns_start(X1eMicNs *m, const X1EAudioControl *ctl, const int16_t *in_r
     m->setpoint = 0;
     m->samples = 0;
     m->last = 0;
+    m->gate_gain = 1.0f;
+    m->vad_hold_blocks = 0u;
+    if (m->gain_lin <= 0.0f || !isfinite(m->gain_lin)) {
+        micns_init_default_params(m);
+    } else {
+        m->smooth_gain = m->mute ? 0.0f : m->gain_lin;
+    }
     memset(&m->s, 0, sizeof(m->s));
     return (m->bypass || m->st) ? 0 : -1;
 }
@@ -158,14 +210,19 @@ static void anchor(X1eMicNs *m, uint64_t written) {
     m->s.anchors++;
 }
 
-/* 执行一次 480 帧 RNNoise 降噪并将结果写入输出 FIFO */
+/* 执行一次 480 帧 RNNoise 降噪、干湿混合、柔和 VAD 门限与软限幅增益并写入 FIFO */
 static void process_block(X1eMicNs *m) {
-    float out[MICNS_BLOCK];
+    float wet[MICNS_BLOCK];
+    float vad = 0.0f;
     const uint64_t t0 = now_ticks(m);
     if (m->st) {
-        m->s.vad_sum += rnnoise_process_frame(m->st, out, m->block);
+        /* 始终维持 RNNoise 内部状态跟踪，确保 0.15s 热切开启时零瞬态毛刺 */
+        vad = rnnoise_process_frame(m->st, wet, m->block);
+        m->s.vad_sum += vad;
+        m->s.last_vad = vad;
     } else {
-        memcpy(out, m->block, sizeof(out));
+        memcpy(wet, m->block, sizeof(wet));
+        m->s.last_vad = 0.0f;
     }
     if (m->ticks) {
         const uint64_t d = now_ticks(m) - t0;
@@ -173,22 +230,64 @@ static void process_block(X1eMicNs *m) {
         if (d > m->s.proc_max_ticks) m->s.proc_max_ticks = d;
     }
 
+    /* 柔和 VAD 背景静音门：开口立即放行，停顿超过 120 ms 后平滑衰减至 -18 dB */
+    float target_gate = 1.0f;
+    if (m->vad_gate && m->st && m->ns_enable) {
+        if (vad >= 0.15f) {
+            m->vad_hold_blocks = 12u; /* 12 * 10 ms = 120 ms 释放保持 */
+            target_gate = 1.0f;
+        } else if (m->vad_hold_blocks > 0u) {
+            m->vad_hold_blocks--;
+            target_gate = 1.0f;
+        } else {
+            target_gate = 0.125f; /* -18 dB 柔和压底噪，不生硬切死 */
+        }
+    } else {
+        m->vad_hold_blocks = 0u;
+    }
+
+    const float mix = (m->st && m->ns_enable) ? m->ns_strength : 0.0f;
+    const float dry_w = 1.0f - mix;
+    const float target_gain = m->mute ? 0.0f : m->gain_lin;
+    /* 10 ms 块内逐样本平滑系数（约 15 ms 时间常数），消除拉链噪与开关爆音 */
+    const float gain_alpha = 0.0028f;
+    const float gate_alpha = (target_gate > m->gate_gain) ? 0.012f : 0.0018f;
+
     double in2 = 0.0, out2 = 0.0;
     if (fifo_fill(m) + MICNS_BLOCK > MICNS_FIFO) {
         m->tail += MICNS_BLOCK;
         m->s.excess++;
     }
     for (uint32_t i = 0; i < MICNS_BLOCK; ++i) {
-        if (!isfinite(out[i])) out[i] = 0.0f;
-        in2 += (double)m->block[i] * (double)m->block[i];
-        out2 += (double)out[i] * (double)out[i];
-        float v = out[i] * (1.0f / 32768.0f);
+        float w = isfinite(wet[i]) ? wet[i] : 0.0f;
+        float d = m->block[i];
+        float blended = d * dry_w + w * mix;
+
+        m->gate_gain   += (target_gate - m->gate_gain) * gate_alpha;
+        m->smooth_gain += (target_gain - m->smooth_gain) * gain_alpha;
+        if (m->mute && m->smooth_gain < 1e-4f) m->smooth_gain = 0.0f;
+
+        /* 统计降噪段能量（在用户手动前置增益之前，以真实反映 RNNoise+VAD 抑制 dB） */
+        float ns_only = blended * m->gate_gain;
+        in2  += (double)d * (double)d;
+        out2 += (double)ns_only * (double)ns_only;
+
+        float v = (ns_only * m->smooth_gain) * (1.0f / 32768.0f);
+        v = micns_soft_limit(v);
         if (v > 1.0f) v = 1.0f;
         else if (v < -1.0f) v = -1.0f;
         m->fifo[(uint32_t)(m->head + i) & FIFO_MASK] = v;
     }
     m->s.in_squares += in2;
     m->s.out_squares += out2;
+    if (in2 > 1.0 && out2 > 1e-6) {
+        float blk_nr = (float)(10.0 * log10(in2 / out2));
+        if (blk_nr < 0.0f) blk_nr = 0.0f;
+        if (blk_nr > 60.0f) blk_nr = 60.0f;
+        m->s.last_nr_db = m->s.blocks == 0u ? blk_nr : (m->s.last_nr_db * 0.85f + blk_nr * 0.15f);
+    } else if (m->mute) {
+        m->s.last_nr_db = 0.0f;
+    }
     m->head += MICNS_BLOCK;
     m->block_fill = 0;
     m->s.blocks++;

@@ -1,8 +1,8 @@
-# X1EAudio-MicNS (v2.1.0 · 四扬声器 DSP V2.1 + RNNoise 降噪麦合体版)
+# X1EAudio-MicNS (v2.2.0 · 四扬声器 DSP V2.1 + AI 降噪麦实时热调合体版)
 
 为 **Lenovo Yoga Slim 7x (`83ED` / Snapdragon X Elite `X1E-78-100` · 4 颗高通 WSA8845 智能功放)** 黑苹果（macOS 27.3）打造的 **全链路高保真音频核心驱动套件**。
 
-v2.1.0 将 **4 通道 Linkwitz-Riley 主动分频声学引擎（DSP V2.1）** 与 **RNNoise 实时 AI 降噪麦克风** 合体封装于单一 `X1EAudio.driver` CoreAudio HAL 插件中，搭配 [iicto/X1EControlBar v1.6.0](https://github.com/iicto/X1EControlBar) 的仿 SoundSource 菜单栏「音效工坊」实现 **0.15 秒免密码热切换**：
+v2.2.0 在 **4 通道 Linkwitz-Riley 主动分频声学引擎（DSP V2.1）** 基础上，为 **RNNoise AI 降噪麦克风** 补齐 0.15 秒免密码热调能力，与 [iicto/X1EControlBar v1.7.0](https://github.com/iicto/X1EControlBar) 的仿 SoundSource「音效工坊 · 四扬声器 / AI 降噪麦」面板深度联动：
 
 - **四扬声器 4 通道独立分频与声学校准（DSP V2.1）**：
   - 4 阶 Linkwitz-Riley (`LR4`) 精准高低音分频（`1850–2050 Hz`）+ 次低音保护高通（`90–108 Hz`），实机物理槽位映射 `[1, 0, 3, 2]`（`WSA0/2 dev1 = 高音`，`WSA0/2 dev2 = 低音`）；
@@ -11,9 +11,11 @@ v2.1.0 将 **4 通道 Linkwitz-Riley 主动分频声学引擎（DSP V2.1）** �
   - **10 段 ISO 图形均衡器 (`31 Hz – 16 kHz`) + 音量联动动态等响度 + 低频居中中高频宽声场**；
   - **2 ms 预读零毛刺真峰值限幅器**：100% 系统音量下零削波、零拍边破音；
   - **13 套精心声学校准预设 + 150 ms 免密码热加载**：直接监听 `/Users/Shared/X1EAudio/dsp.json`，支持命令行 `x1e-audio-dsp` 与 `X1EControlBar v1.6.0` 图形界面无感实时调音。
-- **RNNoise 实时 AI 降噪麦克风（保留零冲突双设备架构）**：
+- **RNNoise 实时 AI 降噪麦克风 V2.2（支持 0.15 秒免密热调与全局闭麦）**：
   - 单一插件复用唯一 `X1EAudioUserClient` 连接并在用户态维护输出/输入分方向引用计数，避免误停扬声器；
-  - 原有 `Yoga Slim 7x Audio` 保持默认输出，独立暴露 **`Yoga Slim 7x Mic (Noise Reduced)`**（48 kHz 单声道 Float32，固定延迟 70 ms）。
+  - 原有 `Yoga Slim 7x Audio` 保持默认输出，独立暴露 **`Yoga Slim 7x Mic (Noise Reduced)`**（48 kHz 单声道 Float32，固定延迟 70 ms）；
+  - 新增 `mic_ns_strength`（`0.0–1.0` 干湿比）、`mic_gain_db`（`-6 ~ +18 dB` 软件前置增益 + `tanh` 防爆音软限幅）、`mic_vad_gate`（120 ms 柔和背景静音门）、`mic_mute`（同时作用于降噪麦与原始双麦的 HAL 全局硬静音）与 `mic_mix_mode`（`avg / ch0 / ch1 / diff` 双麦热切）；
+  - 仅在录音活跃时每 450 ms 后台原子导出 `/Users/Shared/X1EAudio/mic_status.json`（待机 0 I/O 零唤醒），供控制台实时展示降噪抑制 dB 与人声 VAD 概率。
 - **配套内核硬件功放解封（`iicto/Snapdragon-Hackintosh`）**：
   - 修正 WSA8845 `DRE_CTL_1 (0x34B1)` 反相增益编码，开机默认物理模拟推力从 `-6.0 dB (0x12)` 安全解封至 **低音 `+3.0 dB (0x0C)` / 高音 `0.0 dB (0x0E)`**，并提供 `debug.x1e_audio_woofer_pa_db`（红线上限 `+9.0 dB`）与 `debug.x1e_audio_tweeter_pa_db`（红线上限 `+3.0 dB`）实时调参接口。
 
@@ -21,8 +23,8 @@ v2.1.0 将 **4 通道 Linkwitz-Riley 主动分频声学引擎（DSP V2.1）** �
 
 - **DSP V2.1 声学单测（ASan + UBSan, `-Wall -Wextra -Werror`）**：7/7 全绿
   - LR4 分频叠加误差 `-0.05 dB`；70 Hz 虚拟低音谐波补回 `+10.33 dB`；双段 DRC 低音对高音抽吸偏差 `0.000 dB`；10 段 GEQ 1 kHz `+6 dB` 实测 `+6.00 dB`；2 ms 预读限幅 `+15 dBFS` 稳锁 `31604/32767`；14 套预设切换与连续拖滑块无爆音顿挫。
-- **RNNoise 降噪麦（Yoga 实机 + 宿主机单测）**：5/5 全绿
-  - 粉红噪声抑制 `34.2 dB`；实机单块推理均值 `258.4 µs`（单核占用 `2.58%`）；连续交付 `5,911,552` 帧零丢帧。
+- **RNNoise 降噪麦（Yoga 实机 + 宿主机单测）**：6/6 全绿
+  - 粉红噪声抑制 `34.2 dB`；干湿比 `0/50/100%` 抑制 `0.0 / 6.0 / 26.1 dB` 单调通过；`+18 dB` 软限幅峰值稳锁 `0.990`；硬静音严格 `0.000000`；实机单块推理均值 `258.4 µs`（单核占用 `2.58%`）；连续交付 `5,911,552` 帧零丢帧。
 
 ## 目录结构
 
@@ -55,7 +57,7 @@ bash build-x1e-audio-ns.sh
 
 ### 2. 热部署到 Yoga Slim 7x
 
-也可直接从 [Releases](../../releases) 下载预编译的 `X1EAudio-v2.1.0-driver.zip` 解压至 `out/` 后运行：
+也可直接从 [Releases](../../releases) 下载预编译的 `X1EAudio-v2.2.0-driver.zip` 解压至 `out/` 后运行：
 
 ```bash
 # 备份原版驱动，热部署合体驱动 + /usr/local/bin/x1e-audio-dsp 并重启 coreaudiod
@@ -67,11 +69,13 @@ bash deploy-to-yoga.sh <用户名>@<Yoga_IP> --rollback
 
 ### 3. 实时切预设与查看状态
 
-推荐使用菜单栏控制台 [iicto/X1EControlBar v1.6.0](https://github.com/iicto/X1EControlBar) 的「音效工坊」可视化免密实时调音，也可用命令行工具：
+推荐使用菜单栏控制台 [iicto/X1EControlBar v1.7.0](https://github.com/iicto/X1EControlBar) 的「音效工坊」可视化免密实时调音，也可用命令行工具：
 
 ```bash
 /usr/local/bin/x1e-audio-dsp status
-/usr/local/bin/x1e-audio-dsp preset macbook   # 切换预设：macbook / music / cinema / voice / bass / night / bypass 等
+/usr/local/bin/x1e-audio-dsp preset macbook                           # 切换扬声器预设
+/usr/local/bin/x1e-audio-dsp mic --strength 0.85 --gain 3 --mix avg   # 0.15 秒热调 AI 降噪麦
+/usr/local/bin/x1e-audio-dsp mic --mute on                            # 一键全局闭麦
 ```
 
 详细声学原理、硬件功放反相编码表与排障流程见 [docs/Yoga_Slim_7x_音频优化与排障维护手册.md](docs/Yoga_Slim_7x_音频优化与排障维护手册.md)。

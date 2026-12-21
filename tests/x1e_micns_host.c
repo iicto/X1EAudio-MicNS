@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "X1EAudioAbi.h"
+#include "X1EAudioDsp.h"
 #include "X1EMicNsCore.h"
 
 /* 提供给 X1EAudioPlugIn.c (X1E_MICNS_TEST_IO) 的测试桩符号 */
@@ -291,12 +292,100 @@ static void test_plugin_dual_device_and_refcount(void) {
     printf("[PASS] test_plugin_dual_device_and_refcount (双设备属性 + 引用计数防误杀 + 双客户端一致)\n");
 }
 
+/* 强电平 1 kHz 测试音（-6 dBFS，叠加 +18 dB 增益后理论达到 +12 dBFS，检验软限幅封顶） */
+static int16_t loudToneGen(uint64_t idx) {
+    return (int16_t)lrint(16000.0 * sin(2.0 * 3.141592653589793 * 1000.0 * (double)idx / 48000.0));
+}
+
+/* 测试 6：V2.2 降噪干湿比、前置增益防爆音软限幅、柔和 VAD 门限、硬静音与 JSON 钳位 */
+static void test_v22_strength_gain_vad_mute_and_json(void) {
+    /* 1. JSON 解析与越界安全钳位验证 */
+    const char *rawJson =
+        "{\"preset\":\"macbook\",\"mic_ns_enable\":1,\"mic_ns_strength\":1.8,"
+        "\"mic_gain_db\":42.0,\"mic_vad_gate\":true,\"mic_mute\":0,\"mic_mix_mode\":\"diff\"}";
+    X1EDspConfig cfg;
+    assert(x1e_dsp_parse_json(rawJson, strlen(rawJson), &cfg));
+    assert(cfg.mic_ns_enable == 1u);
+    assert(fabsf(cfg.mic_ns_strength - 1.0f) < 1e-5f); /* 钳位至 1.0 */
+    assert(fabsf(cfg.mic_gain_db - 18.0f) < 1e-5f);    /* 钳位至 +18 dB */
+    assert(cfg.mic_vad_gate == 1u);
+    assert(cfg.mic_mute == 0u);
+    assert(cfg.mic_mix_mode == 3u);
+
+    /* 向后兼容：旧版 JSON 无 mic_* 字段时回落默认值 */
+    const char *oldJson = "{\"preset\":\"music\",\"bypass\":false}";
+    X1EDspConfig oldCfg;
+    assert(x1e_dsp_parse_json(oldJson, strlen(oldJson), &oldCfg));
+    assert(oldCfg.mic_ns_enable == 1u);
+    assert(fabsf(oldCfg.mic_ns_strength - 1.0f) < 1e-5f);
+    assert(fabsf(oldCfg.mic_gain_db - 0.0f) < 1e-5f);
+    assert(oldCfg.mic_vad_gate == 0u && oldCfg.mic_mute == 0u && oldCfg.mic_mix_mode == 0u);
+
+    /* 2. 干湿比单调性（strength=0.0 vs 0.5 vs 1.0 对粉红噪声的抑制量递增） */
+    float strengths[3] = { 0.0f, 0.5f, 1.0f };
+    double nr_vals[3] = { 0.0, 0.0, 0.0 };
+    float out[480];
+    for (int k = 0; k < 3; ++k) {
+        initMockControl();
+        X1eMicNs ns;
+        assert(x1e_micns_init(&ns, x1e_test_ctl, gInRing, 0, X1E_MIC_MIX_AVG, NULL) == 0);
+        X1eMicNsParams p = { 1, strengths[k], 0.0f, 0, 0, X1E_MIC_MIX_AVG };
+        x1e_micns_apply_params(&ns, &p, 2u);
+        for (int step = 0; step < 80; ++step) {
+            pushStereoFrames(x1e_test_ctl, gInRing, 480u, noiseGen, noiseGen);
+            (void)x1e_micns_read(&ns, out, 480u);
+        }
+        nr_vals[k] = (ns.s.out_squares > 1.0) ? (10.0 * log10(ns.s.in_squares / ns.s.out_squares)) : 60.0;
+        x1e_micns_free(&ns);
+    }
+    assert(nr_vals[0] < 0.5);
+    assert(nr_vals[1] > nr_vals[0] + 3.0);
+    assert(nr_vals[2] > nr_vals[1] + 5.0);
+
+    /* 3. 前置 +18 dB 过载软限幅不爆表 + 硬静音零输出 + VAD 门限压底噪 */
+    initMockControl();
+    X1eMicNs ns;
+    assert(x1e_micns_init(&ns, x1e_test_ctl, gInRing, 0, X1E_MIC_MIX_AVG, NULL) == 0);
+    X1eMicNsParams pGain = { 0, 0.0f, 18.0f, 0, 0, X1E_MIC_MIX_CH0 };
+    x1e_micns_apply_params(&ns, &pGain, 3u);
+    float peakGain = 0.0f;
+    for (int step = 0; step < 50; ++step) {
+        pushStereoFrames(x1e_test_ctl, gInRing, 480u, loudToneGen, loudToneGen);
+        (void)x1e_micns_read(&ns, out, 480u);
+        for (int i = 0; i < 480; ++i) {
+            assert(isfinite(out[i]));
+            float a = fabsf(out[i]);
+            if (a > peakGain) peakGain = a;
+        }
+    }
+    assert(peakGain > 0.90f && peakGain <= 0.995f);
+
+    /* 切硬静音后经过平滑过渡必须严格全 0 */
+    X1eMicNsParams pMute = { 1, 1.0f, 6.0f, 1, 1, X1E_MIC_MIX_AVG };
+    x1e_micns_apply_params(&ns, &pMute, 4u);
+    for (int step = 0; step < 40; ++step) {
+        pushStereoFrames(x1e_test_ctl, gInRing, 480u, noiseGen, noiseGen);
+        (void)x1e_micns_read(&ns, out, 480u);
+    }
+    float peakMute = 0.0f;
+    for (int i = 0; i < 480; ++i) {
+        float a = fabsf(out[i]);
+        if (a > peakMute) peakMute = a;
+    }
+    assert(peakMute < 1e-5f);
+    x1e_micns_free(&ns);
+
+    printf("[PASS] test_v22_strength_gain_vad_mute_and_json (干湿比 %.1f/%.1f/%.1f dB, 软限幅峰值 %.3f, 硬静音 %.6f)\n",
+           nr_vals[0], nr_vals[1], nr_vals[2], peakGain, peakMute);
+}
+
 int main(void) {
     test_mix_and_passthrough();
     test_rnnoise_suppression_and_silence();
     test_clock_drift_slip();
     test_cappos_jump_recovery();
     test_plugin_dual_device_and_refcount();
+    test_v22_strength_gain_vad_mute_and_json();
     printf("ALL TESTS PASSED\n");
     return 0;
 }

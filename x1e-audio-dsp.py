@@ -14,6 +14,7 @@ import tempfile
 from pathlib import Path
 
 USER_CONFIG_PATH = Path("/Users/Shared/X1EAudio/dsp.json")
+MIC_STATUS_PATH = Path("/Users/Shared/X1EAudio/mic_status.json")
 SYS_CONFIG_PATH = Path("/Library/Preferences/com.x1e.audio.dsp.json")
 PRESETS = (
     "macbook", "cinema", "magic-boost", "night",
@@ -112,6 +113,14 @@ def main() -> int:
     p_tune.add_argument("--tweeter-drc-makeup", type=float, help="高音独立 DRC 响度补偿 dB (-6..14)")
     p_tune.add_argument("--geq", type=str, help="10 段图形 EQ 逗号分隔 dB 值（如 2,3,2,0,-1,0,1,0,-1,-2）")
 
+    p_mic = sub.add_parser("mic", help="0.15 秒免密码热调 AI 降噪麦参数（强度/增益/VAD 门限/静音/双麦模式）")
+    p_mic.add_argument("--ns", choices=("on", "off"), help="RNNoise AI 降噪开关")
+    p_mic.add_argument("--strength", type=float, help="降噪干湿比 (0.0..1.0，例如 0.6/0.85/1.0)")
+    p_mic.add_argument("--gain", type=float, help="前置拾音增益 dB (-6.0..+18.0，内置软限幅防破音)")
+    p_mic.add_argument("--vad-gate", choices=("on", "off"), help="柔和 VAD 背景静音门开关")
+    p_mic.add_argument("--mute", choices=("on", "off"), help="全局麦克风一键静音开关")
+    p_mic.add_argument("--mix", choices=("avg", "ch0", "ch1", "diff"), help="双麦阵列拾音模式")
+
     args = parser.parse_args()
     cfg = load_existing()
 
@@ -121,8 +130,11 @@ def main() -> int:
         return 0
 
     if args.cmd == "status":
-        print(f"=== DSP JSON 配置 ({active_config_path()}) ===")
+        print(f"=== DSP / Mic JSON 配置 ({active_config_path()}) ===")
         print(json.dumps(cfg, indent=2, ensure_ascii=False))
+        if MIC_STATUS_PATH.exists():
+            print("=== AI 降噪麦实时运行状态 ===")
+            print(MIC_STATUS_PATH.read_text(encoding="utf-8").strip())
         print("=== 内核音频与 WSA8845 功放状态 ===")
         print("status    :", read_sysctl("debug.x1e_audio_status"))
         print("woofer_pa :", read_sysctl("debug.x1e_audio_woofer_pa_db"), "(0.1 dB)")
@@ -136,6 +148,10 @@ def main() -> int:
             "channel_map": ch_map,
             "solo_channel": -1,
         }
+        # 切换扬声器预设时完整保留麦克风降噪与静音配置
+        for mk in ("mic_ns_enable", "mic_ns_strength", "mic_gain_db", "mic_vad_gate", "mic_mute", "mic_mix_mode"):
+            if mk in cfg:
+                new_cfg[mk] = cfg[mk]
         out = save_atomic(new_cfg)
         print(f"已切换预设 -> {args.name}（已写入 {out}，约 0.15 秒无爆音生效）")
         return 0
@@ -184,6 +200,34 @@ def main() -> int:
         out = save_atomic(cfg)
         print(f"已写入微调参数 -> {out}（约 0.15 秒实时生效）：")
         print(json.dumps(cfg, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.cmd == "mic":
+        changed = False
+        if args.ns is not None:
+            cfg["mic_ns_enable"] = (args.ns == "on")
+            changed = True
+        if args.strength is not None:
+            cfg["mic_ns_strength"] = max(0.0, min(1.0, args.strength))
+            changed = True
+        if args.gain is not None:
+            cfg["mic_gain_db"] = max(-6.0, min(18.0, args.gain))
+            changed = True
+        if args.vad_gate is not None:
+            cfg["mic_vad_gate"] = (args.vad_gate == "on")
+            changed = True
+        if args.mute is not None:
+            cfg["mic_mute"] = (args.mute == "on")
+            changed = True
+        if args.mix is not None:
+            cfg["mic_mix_mode"] = args.mix
+            changed = True
+        if not changed:
+            print("未指定任何麦克风参数，当前麦克风配置：")
+            print(json.dumps({k: cfg.get(k) for k in ("mic_ns_enable", "mic_ns_strength", "mic_gain_db", "mic_vad_gate", "mic_mute", "mic_mix_mode")}, indent=2, ensure_ascii=False))
+            return 0
+        out = save_atomic(cfg)
+        print(f"已更新 AI 降噪麦配置 -> {out}（约 0.15 秒实时生效）")
         return 0
 
     return 0

@@ -31,6 +31,7 @@ extern "C" {
 #define X1E_DSP_LOOKAHEAD_SAMPLES  (X1E_DSP_LOOKAHEAD_BUCKETS * X1E_DSP_LOOKAHEAD_BUCKET_N) /* 96 采样 = 2.0 ms @ 48 kHz */
 #define X1E_DSP_USER_CONFIG_PATH   "/Users/Shared/X1EAudio/dsp.json"
 #define X1E_DSP_CONFIG_PATH        "/Library/Preferences/com.x1e.audio.dsp.json"
+#define X1E_MIC_STATUS_PATH        "/Users/Shared/X1EAudio/mic_status.json"
 
 /* 内置预设枚举（完整兼容 V1/V2 编号并扩展仿 SoundSource 专业音效库） */
 typedef enum {
@@ -104,6 +105,14 @@ typedef struct {
     /* 通道映射与单通道定位诊断 */
     uint8_t channel_map[4];    /* 输出逻辑槽位 [0..3] -> 物理源 [0=LW,1=LT,2=RW,3=RT] */
     int8_t  solo_channel;      /* -1=全部正常输出，0..3=仅指定物理槽位发声 */
+
+    /* V2.2 AI 降噪麦克风热调参数（全部可选，完全向后兼容旧版 JSON） */
+    uint32_t mic_ns_enable;    /* 1=启用 RNNoise 降噪，0=原声直通盲听对照 */
+    float    mic_ns_strength;  /* RNNoise 降噪干湿比 0.0..1.0（默认 1.0） */
+    float    mic_gain_db;      /* 软件前置增益 -6.0..+18.0 dB（后接防爆音软限幅） */
+    uint32_t mic_vad_gate;     /* 1=开启柔和 VAD 背景静音门（静默衰减 -18 dB） */
+    uint32_t mic_mute;         /* 1=全局麦克风硬静音（同时作用于降噪麦与原始双麦） */
+    uint32_t mic_mix_mode;     /* 0=AVG(双麦平均), 1=CH0(左), 2=CH1(右), 3=DIFF(差分) */
 } X1EDspConfig;
 
 /* 双精度 DF2T 二阶 Biquad 滤波器 */

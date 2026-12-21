@@ -217,6 +217,14 @@ void x1e_dsp_preset_config(X1EDspConfig *cfg, X1EDspPresetId preset) {
     cfg->channel_map[3] = 2u; /* 物理槽位 3 <- 右低音 */
     cfg->solo_channel   = -1;
 
+    /* V2.2 AI 降噪麦克风默认参数（默认开启 100% RNNoise、0 dB 增益、双麦平均） */
+    cfg->mic_ns_enable   = 1u;
+    cfg->mic_ns_strength = 1.0f;
+    cfg->mic_gain_db     = 0.0f;
+    cfg->mic_vad_gate    = 0u;
+    cfg->mic_mute        = 0u;
+    cfg->mic_mix_mode    = 0u;
+
     /* 统一物理声学底座：压柔高音(-3.5 dB / 分频点 1900 Hz) + 厚实低音(95 Hz / +4.0 dB) */
     cfg->preamp_db             = 0.5f;
     cfg->stereo_width          = 1.22f;
@@ -510,6 +518,14 @@ void x1e_dsp_sanitize_config(X1EDspConfig *cfg) {
         if (cfg->channel_map[i] > 3u) cfg->channel_map[i] = (uint8_t)i;
     }
     if (cfg->solo_channel < -1 || cfg->solo_channel > 3) cfg->solo_channel = -1;
+
+    /* V2.2 麦克风热调参数安全边界强钳位 */
+    cfg->mic_ns_enable   = cfg->mic_ns_enable ? 1u : 0u;
+    cfg->mic_ns_strength = clampf(cfg->mic_ns_strength, 0.0f, 1.0f);
+    cfg->mic_gain_db     = clampf(cfg->mic_gain_db, -6.0f, 18.0f);
+    cfg->mic_vad_gate    = cfg->mic_vad_gate ? 1u : 0u;
+    cfg->mic_mute        = cfg->mic_mute ? 1u : 0u;
+    if (cfg->mic_mix_mode > 3u) cfg->mic_mix_mode = 0u;
 }
 
 /* ---- 极简零堆分配 JSON 配置解析器 --------------------------------------- */
@@ -825,6 +841,34 @@ bool x1e_dsp_parse_json(const char *json, size_t len, X1EDspConfig *out_cfg) {
                 if (!parse_eq_array(&c2, cfg.woofer_eq, &cfg.woofer_eq_count)) return false;
             } else if (strcmp(key, "tweeter_eq") == 0) {
                 if (!parse_eq_array(&c2, cfg.tweeter_eq, &cfg.tweeter_eq_count)) return false;
+            } else if (strcmp(key, "mic_ns_enable") == 0) {
+                int v = 1; if (!j_read_bool_or_int(&c2, &v)) return false;
+                cfg.mic_ns_enable = v ? 1u : 0u;
+            } else if (strcmp(key, "mic_ns_strength") == 0) {
+                double v = 1.0; if (!j_read_number(&c2, &v)) return false;
+                cfg.mic_ns_strength = (float)v;
+            } else if (strcmp(key, "mic_gain_db") == 0) {
+                double v = 0.0; if (!j_read_number(&c2, &v)) return false;
+                cfg.mic_gain_db = (float)v;
+            } else if (strcmp(key, "mic_vad_gate") == 0) {
+                int v = 0; if (!j_read_bool_or_int(&c2, &v)) return false;
+                cfg.mic_vad_gate = v ? 1u : 0u;
+            } else if (strcmp(key, "mic_mute") == 0) {
+                int v = 0; if (!j_read_bool_or_int(&c2, &v)) return false;
+                cfg.mic_mute = v ? 1u : 0u;
+            } else if (strcmp(key, "mic_mix_mode") == 0) {
+                j_skip_ws(&c2);
+                if (c2.p < c2.end && *c2.p == '"') {
+                    char mode_str[16];
+                    if (!j_read_string(&c2, mode_str, sizeof(mode_str))) return false;
+                    if (strcmp(mode_str, "ch0") == 0 || strcmp(mode_str, "left") == 0) cfg.mic_mix_mode = 1u;
+                    else if (strcmp(mode_str, "ch1") == 0 || strcmp(mode_str, "right") == 0) cfg.mic_mix_mode = 2u;
+                    else if (strcmp(mode_str, "diff") == 0) cfg.mic_mix_mode = 3u;
+                    else cfg.mic_mix_mode = 0u;
+                } else {
+                    int v = 0; if (!j_read_bool_or_int(&c2, &v)) return false;
+                    cfg.mic_mix_mode = (v >= 0 && v <= 3) ? (uint32_t)v : 0u;
+                }
             } else {
                 if (!j_skip_value(&c2, 0)) return false;
             }

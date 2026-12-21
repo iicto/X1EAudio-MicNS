@@ -126,6 +126,25 @@ static bool loadDspConfigFile(X1EDspConfig *out_cfg) {
     return x1e_dsp_parse_json(buf, (size_t)n, out_cfg);
 }
 
+/* 降噪设备 (kNsDevice) 核心状态（供 watcher 线程与实时输入路径共享） */
+static X1eMicNs    gNsCore;
+static int         gNsCoreInited = 0;
+static atomic_int  gNsActive     = 0;
+
+/* 将 X1EDspConfig 中的 V2.2 麦克风参数转换为 X1eMicNsParams */
+static inline X1eMicNsParams micParamsFromDsp(const X1EDspConfig *cfg, X1eMicMixMode fallbackMix) {
+    X1eMicNsParams p;
+    p.ns_enable   = cfg->mic_ns_enable ? 1 : 0;
+    p.ns_strength = cfg->mic_ns_strength;
+    p.gain_db     = cfg->mic_gain_db;
+    p.vad_gate    = cfg->mic_vad_gate ? 1 : 0;
+    p.mute        = cfg->mic_mute ? 1 : 0;
+    p.mix_mode    = (cfg->mic_mix_mode <= (uint32_t)X1E_MIC_MIX_DIFF)
+                        ? (X1eMicMixMode)cfg->mic_mix_mode
+                        : fallbackMix;
+    return p;
+}
+
 #ifndef X1E_MICNS_TEST_IO
 static void publishDspConfig(const X1EDspConfig *cfg) {
     const uint32_t cur  = atomic_load_explicit(&gDspCfgIdx, memory_order_relaxed) & 1u;
@@ -135,6 +154,28 @@ static void publishDspConfig(const X1EDspConfig *cfg) {
     atomic_fetch_add_explicit(&gDspCfgGen, 1u, memory_order_release);
 }
 
+/* 后台非实时线程原子写入轻量麦克风状态快照（仅活跃时每 ~450 ms 写一次，待机 0 I/O） */
+static void writeMicStatusSnapshot(int active, float vad, float nr_db, uint64_t blocks, uint32_t mix_mode) {
+    static const char *const kMixNames[4] = { "avg", "ch0", "ch1", "diff" };
+    const char *mixStr = kMixNames[mix_mode <= 3u ? mix_mode : 0u];
+    const char *tmpPath = "/Users/Shared/X1EAudio/.mic_status.json.tmp";
+    int fd = open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+    char buf[256];
+    int n = snprintf(buf, sizeof(buf),
+                     "{\"active\":%s,\"vad\":%.3f,\"nr_db\":%.1f,\"blocks\":%llu,\"mix\":\"%s\"}\n",
+                     active ? "true" : "false",
+                     (double)vad,
+                     (double)nr_db,
+                     (unsigned long long)blocks,
+                     mixStr);
+    if (n > 0 && n < (int)sizeof(buf)) {
+        (void)write(fd, buf, (size_t)n);
+    }
+    close(fd);
+    (void)rename(tmpPath, X1E_MIC_STATUS_PATH);
+}
+
 static void *dspConfigWatcherThread(void *arg) {
     (void)arg;
     const char *last_path = NULL;
@@ -142,6 +183,8 @@ static void *dspConfigWatcherThread(void *arg) {
     long   last_nsec = 0;
     off_t  last_size = -1;
     ino_t  last_ino  = 0;
+    unsigned micTick = 0u;
+    int lastMicActive = -1;
 
     struct stat st;
     const char *init_path = resolveDspConfigPath(&st);
@@ -171,8 +214,9 @@ static void *dspConfigWatcherThread(void *arg) {
                 if (loadDspConfigFile(&parsed)) {
                     publishDspConfig(&parsed);
                     os_log(gLog ? gLog : OS_LOG_DEFAULT,
-                           "X1EAudioHAL: 150ms 热加载 DSP 配置成功 (preset=%u bypass=%u xover=%.0fHz solo=%d)",
-                           parsed.preset_id, parsed.bypass, parsed.crossover_hz, (int)parsed.solo_channel);
+                           "X1EAudioHAL: 150ms 热加载 DSP/Mic 配置成功 (preset=%u bypass=%u xover=%.0fHz mic_ns=%u/%.2f gain=%.1fdB mute=%u)",
+                           parsed.preset_id, parsed.bypass, parsed.crossover_hz,
+                           parsed.mic_ns_enable, parsed.mic_ns_strength, parsed.mic_gain_db, parsed.mic_mute);
                 }
             }
         } else if (last_path != NULL) {
@@ -185,6 +229,20 @@ static void *dspConfigWatcherThread(void *arg) {
             x1e_dsp_preset_config(&def, X1E_DSP_PRESET_MACBOOK);
             publishDspConfig(&def);
             os_log(gLog ? gLog : OS_LOG_DEFAULT, "X1EAudioHAL: DSP 配置文件已移除，恢复默认 macbook 预设");
+        }
+
+        /* 仅在降噪麦活跃期间每 450 ms 刷新状态快照；停麦瞬间写一次 active=false，待机零磁盘唤醒 */
+        const int activeNow = atomic_load(&gNsActive) ? 1 : 0;
+        if (activeNow) {
+            if (lastMicActive != 1 || (++micTick % 3u) == 0u) {
+                writeMicStatusSnapshot(1, gNsCore.s.last_vad, gNsCore.s.last_nr_db,
+                                       gNsCore.s.blocks, (uint32_t)gNsCore.mix_mode);
+            }
+            lastMicActive = 1;
+        } else if (lastMicActive != 0) {
+            writeMicStatusSnapshot(0, 0.0f, 0.0f, 0u, (uint32_t)gNsCore.mix_mode);
+            lastMicActive = 0;
+            micTick = 0u;
         }
     }
     return NULL;
@@ -219,10 +277,7 @@ static void ensureDspInit(void) {
 #endif
 }
 
-/* 降噪设备 (kNsDevice) 状态 */
-static X1eMicNs    gNsCore;
-static int         gNsCoreInited = 0;
-static atomic_int  gNsActive     = 0;
+/* 降噪设备 (kNsDevice) 运行期缓冲与时钟状态（gNsCore / gNsActive 声明见上文） */
 static uint64_t    gNsAnchorHost = 0;
 static uint64_t    gNsSeed       = 0;
 static float       gNsRing[kNsRingFrames + kNsProduceFrames - 1u];
@@ -941,6 +996,11 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
                     os_log_error(gLog ? gLog : OS_LOG_DEFAULT,
                                  "X1EAudioNS: RNNoise 初始化失败，降级为直通模式");
                 }
+                /* 启动瞬间立即同步当前 dsp.json 的麦克风热调参数 */
+                const uint32_t gen = atomic_load_explicit(&gDspCfgGen, memory_order_acquire);
+                const uint32_t idx = atomic_load_explicit(&gDspCfgIdx, memory_order_acquire) & 1u;
+                const X1eMicNsParams mp = micParamsFromDsp(&gDspCfgSlot[idx], resolveMixMode());
+                x1e_micns_apply_params(&gNsCore, &mp, gen);
                 gNsProducedValid = 0;
                 gNsProducedStart = 0;
                 gNsProducedEnd   = 0;
@@ -1100,6 +1160,13 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
             return 0;
         }
         const uint64_t end = start + frames;
+        /* 无锁检查 150ms 热更新版本号，将最新降噪强度/增益/VAD门限/静音实时同步到 gNsCore */
+        const uint32_t micGen = atomic_load_explicit(&gDspCfgGen, memory_order_acquire);
+        if (micGen != gNsCore.applied_gen) {
+            const uint32_t idx = atomic_load_explicit(&gDspCfgIdx, memory_order_acquire) & 1u;
+            const X1eMicNsParams mp = micParamsFromDsp(&gDspCfgSlot[idx], gNsCore.mix_mode);
+            x1e_micns_apply_params(&gNsCore, &mp, micGen);
+        }
         if (!gNsProducedValid ||
             (start > gNsProducedEnd && start - gNsProducedEnd > kNsRingFrames / 2u) ||
             (end < gNsProducedEnd && gNsProducedEnd - end > kNsRingFrames / 2u)) {
@@ -1201,14 +1268,26 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
         uint64_t t = (uint64_t)info->mInputTime.mSampleTime;
         const uint64_t written = __atomic_load_n(&gControl->in_written, __ATOMIC_ACQUIRE);
         if (t + frames > written) diag->in_misses += 1;
-        for (UInt32 i = 0; i < frames; ++i, ++t) {
-            if (t < written) {
-                const int16_t *src = gIn + 2u * (t % X1E_AUDIO_RING_FRAMES);
-                dst[2u * i]      = (Float32)src[0] / 32768.0f;
-                dst[2u * i + 1u] = (Float32)src[1] / 32768.0f;
-            } else {
-                dst[2u * i]      = 0.0f;
-                dst[2u * i + 1u] = 0.0f;
+        /* 同步支持全局一键闭麦与前置增益（确保切换原始双麦时闭麦按钮依然 100% 有效） */
+        const uint32_t cfgIdx = atomic_load_explicit(&gDspCfgIdx, memory_order_acquire) & 1u;
+        const uint32_t rawMuted = gDspCfgSlot[cfgIdx].mic_mute;
+        const float rawGain = rawMuted ? 0.0f : powf(10.0f, gDspCfgSlot[cfgIdx].mic_gain_db * 0.05f);
+        if (rawMuted) {
+            memset(dst, 0, (size_t)frames * 2u * sizeof(*dst));
+        } else {
+            for (UInt32 i = 0; i < frames; ++i, ++t) {
+                if (t < written) {
+                    const int16_t *src = gIn + 2u * (t % X1E_AUDIO_RING_FRAMES);
+                    float l = ((Float32)src[0] / 32768.0f) * rawGain;
+                    float r = ((Float32)src[1] / 32768.0f) * rawGain;
+                    if (l > 1.0f) l = 1.0f; else if (l < -1.0f) l = -1.0f;
+                    if (r > 1.0f) r = 1.0f; else if (r < -1.0f) r = -1.0f;
+                    dst[2u * i]      = l;
+                    dst[2u * i + 1u] = r;
+                } else {
+                    dst[2u * i]      = 0.0f;
+                    dst[2u * i + 1u] = 0.0f;
+                }
             }
         }
     }
