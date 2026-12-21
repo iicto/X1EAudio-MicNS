@@ -2,7 +2,7 @@
 
 为 **Lenovo Yoga Slim 7x (`83ED` / Snapdragon X Elite `X1E-78-100` · 4 颗高通 WSA8845 智能功放)** 黑苹果（macOS 27.3）打造的 **全链路高保真音频核心驱动套件**。
 
-v2.2.0 在 **4 通道 Linkwitz-Riley 主动分频声学引擎（DSP V2.1）** 基础上，为 **RNNoise AI 降噪麦克风** 补齐 0.15 秒免密码热调能力，与 [iicto/X1EControlBar v1.7.0](https://github.com/iicto/X1EControlBar) 的仿 SoundSource「音效工坊 · 四扬声器 / AI 降噪麦」面板深度联动：
+v2.2.0 在 **4 通道 Linkwitz-Riley 主动分频声学引擎（DSP V2.1）** 基础上，为 **RNNoise AI 降噪麦克风** 补齐 0.15 秒免密码热调能力，与 [Lenovo-Yoga-Slim-7x-X1EControlBar v1.7.0](https://github.com/iicto/Lenovo-Yoga-Slim-7x-X1EControlBar) 的仿 SoundSource「音效工坊 · 四扬声器 / AI 降噪麦」面板深度联动：
 
 - **四扬声器 4 通道独立分频与声学校准（DSP V2.1）**：
   - 4 阶 Linkwitz-Riley (`LR4`) 精准高低音分频（`1850–2050 Hz`）+ 次低音保护高通（`90–108 Hz`），实机物理槽位映射 `[1, 0, 3, 2]`（`WSA0/2 dev1 = 高音`，`WSA0/2 dev2 = 低音`）；
@@ -69,7 +69,7 @@ bash deploy-to-yoga.sh <用户名>@<Yoga_IP> --rollback
 
 ### 3. 实时切预设与查看状态
 
-推荐使用菜单栏控制台 [iicto/X1EControlBar v1.7.0](https://github.com/iicto/X1EControlBar) 的「音效工坊」可视化免密实时调音，也可用命令行工具：
+推荐使用菜单栏控制台 [Lenovo-Yoga-Slim-7x-X1EControlBar v1.7.0](https://github.com/iicto/Lenovo-Yoga-Slim-7x-X1EControlBar) 的「音效工坊」可视化免密实时调音，也可用命令行工具：
 
 ```bash
 /usr/local/bin/x1e-audio-dsp status
