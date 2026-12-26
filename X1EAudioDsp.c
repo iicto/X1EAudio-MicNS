@@ -210,11 +210,12 @@ void x1e_dsp_preset_config(X1EDspConfig *cfg, X1EDspPresetId preset) {
     if (!cfg) return;
     memset(cfg, 0, sizeof(*cfg));
     cfg->preset_id = (uint32_t)preset;
-    /* Yoga Slim 7x (83ED) 实机实听标定物理通道映射：dev1=高音(0,2), dev2=低音(1,3) */
-    cfg->channel_map[0] = 1u; /* 物理槽位 0 <- 左高音 */
-    cfg->channel_map[1] = 0u; /* 物理槽位 1 <- 左低音 */
-    cfg->channel_map[2] = 3u; /* 物理槽位 2 <- 右高音 */
-    cfg->channel_map[3] = 2u; /* 物理槽位 3 <- 右低音 */
+    /* 新版 unified-20261226 内核已按 SoundWire unique_id 硬件对齐 [LW, LT, RW, RT]，默认直通 [0, 1, 2, 3]
+     * （如使用旧版未对齐内核，执行 `x1e-audio-dsp swap-wt on` 切回 [1, 0, 3, 2]） */
+    cfg->channel_map[0] = 0u; /* 物理槽位 0 <- 左低音 */
+    cfg->channel_map[1] = 1u; /* 物理槽位 1 <- 左高音 */
+    cfg->channel_map[2] = 2u; /* 物理槽位 2 <- 右低音 */
+    cfg->channel_map[3] = 3u; /* 物理槽位 3 <- 右高音 */
     cfg->solo_channel   = -1;
 
     /* V2.2 AI 降噪麦克风默认参数（默认开启 100% RNNoise、0 dB 增益、双麦平均） */

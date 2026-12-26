@@ -77,9 +77,9 @@ static void test_lr4_crossover_and_protection(void) {
     /* 纯净 LR4 配置：关闭 DRC、虚拟低音、等响度与 EQ，验证数学理论特性 */
     X1EDspConfig cfg;
     x1e_dsp_preset_config(&cfg, X1E_DSP_PRESET_BALANCED);
-    /* 验证 Yoga Slim 7x (83ED) 实测默认物理映射为 [1, 0, 3, 2] */
-    assert(cfg.channel_map[0] == 1u && cfg.channel_map[1] == 0u &&
-           cfg.channel_map[2] == 3u && cfg.channel_map[3] == 2u);
+    /* 验证新版 unique_id 硬件对齐内核下出厂默认映射为标准直通 [0, 1, 2, 3] */
+    assert(cfg.channel_map[0] == 0u && cfg.channel_map[1] == 1u &&
+           cfg.channel_map[2] == 2u && cfg.channel_map[3] == 3u);
     /* 单测中按逻辑顺序 [LW, LT, RW, RT] 测量低音/高音支路频响 */
     cfg.channel_map[0]  = 0u; cfg.channel_map[1] = 1u;
     cfg.channel_map[2]  = 2u; cfg.channel_map[3] = 3u;
@@ -367,7 +367,7 @@ static void test_json_parser_and_clamping(void) {
 static void test_solo_swap_and_2ch_fallback(void) {
     X1EDspConfig cfg;
     x1e_dsp_preset_config(&cfg, X1E_DSP_PRESET_BALANCED);
-    cfg.solo_channel = 2; /* Yoga 实测默认映射 [1,0,3,2] 下，物理槽位 2 = 右高音 */
+    cfg.solo_channel = 3; /* 标准直通映射 [0,1,2,3] 下，物理槽位 3 = 右高音 */
 
     float in_buf[1024 * 2];
     int16_t out4[1024 * 4];
@@ -389,7 +389,7 @@ static void test_solo_swap_and_2ch_fallback(void) {
             if (a > pk[c]) pk[c] = a;
         }
     }
-    assert(pk[0] == 0 && pk[1] == 0 && pk[2] > 2000 && pk[3] == 0);
+    assert(pk[0] == 0 && pk[1] == 0 && pk[2] == 0 && pk[3] > 2000);
 
     /* 验证 2ch 降级模式 */
     x1e_dsp_preset_config(&cfg, X1E_DSP_PRESET_CINEMA);

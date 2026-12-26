@@ -22,7 +22,7 @@ PRESETS = (
     "classical", "electronic", "gaming", "soft-treble",
     "balanced", "loud", "voice", "bypass",
 )
-DEFAULT_CHANNEL_MAP = [1, 0, 3, 2]  # Yoga Slim 7x (83ED) 实测：dev1=高音, dev2=低音
+DEFAULT_CHANNEL_MAP = [0, 1, 2, 3]  # 新版内核已按 SoundWire unique_id 硬件对齐 [LW, LT, RW, RT]（旧版未对齐内核可用 swap-wt on 切 [1,0,3,2]）
 
 
 def active_config_path() -> Path:

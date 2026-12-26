@@ -291,9 +291,10 @@ clang -O2 -Wall -Wextra -Werror tools/stage1-kc/native-audio/X1EGpr.c tools/stag
 
 以下结论均已在 Lenovo Yoga Slim 7x (83ED) 实机 macOS 27.3 (`26C60`) 上完成实测并固化为代码默认值：
 
-1. **4 颗 WSA8845 物理声学映射定版：`[1, 0, 3, 2]`**
-   - 经实听对比确认，本机 SoundWire 物理槽位排布为：**`WSA0 dev1` = 左高音、`WSA0 dev2` = 左低音、`WSA2 dev1` = 右高音、`WSA2 dev2` = 右低音**。
-   - 因此正确映射为 `"channel_map": [1, 0, 3, 2]`（`swap-wt on`），已在 `X1EAudioDsp.c` 与 `x1e-audio-dsp.py` 中设为出厂默认，开启后音量饱满洪亮且无破音；若误设为 `[0, 1, 2, 3]` 会导致低音进高音、高音进低音，声音立刻变闷变小。
+1. **4 颗 WSA8845 物理声学映射定版（2026-12-26 新版内核更新为标准直通 `[0, 1, 2, 3]`）**
+   - 本机 SoundWire 物理单元为：`WSA0/2 dev1 (id0=0x402170221)` = 高音、`WSA0/2 dev2 (id1=0x402170220)` = 低音。
+   - **新版内核（`unified-20261226` `7619a2e` + `2211e4a` 起）**：内核已在 SoundWire 端口层按 `unique_id` 自动将逻辑 `[LW, LT, RW, RT]` 对齐到正确物理功放，因此用户态 `/Users/Shared/X1EAudio/dsp.json` 须使用标准直通 **`"channel_map": [0, 1, 2, 3]`**（`x1e-audio-dsp swap-wt off`），已在 `X1EAudioDsp.c` 与 `x1e-audio-dsp.py` 中更新为出厂默认；若在新内核下沿用旧版 `[1, 0, 3, 2]` 会发生“双重互换”导致低音送入高音单元、声音变小发闷。
+   - **旧版未对齐内核（`2026-12-23` 及之前）**：如回退至旧版硬编码 `dev1->offset1` 内核，可执行 `x1e-audio-dsp swap-wt on` 切回 `[1, 0, 3, 2]`。
 2. **深度睡眠唤醒无声已彻底根治**
    - 根因：深度睡眠 `mode=2` 释放全部 13 路 PRM 投票前未关闭 ADSP AudioReach 音频图，且唤醒后 LDO 重上电缺少稳压延时，导致唤醒后 ADSP 与 WSA Macro 失步、4 颗 WSA8845 集体触发 `err0=0x02` 卡死在 `0x20`。
    - 修复：睡眠释放 PRM 前先干净执行 `GRAPH_CLOSE` 与 `MEM_UNMAP`；唤醒 `setWsaRailsPower(true)` 后增加 `15 ms` POR 稳压延时并重建 AudioReach 图；`enableSpeakersHardware()` 增强单颗 `initWsa884xChip` 重试自愈。实机验证 `sleep_ok=1 wake_ok=1` 后 4/4 颗 WSA8845 全绿 `802f/50000b0`。
