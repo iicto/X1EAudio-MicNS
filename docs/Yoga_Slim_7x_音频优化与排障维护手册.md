@@ -322,3 +322,21 @@ clang -O2 -Wall -Wextra -Werror tools/stage1-kc/native-audio/X1EGpr.c tools/stag
    - 在 `X1EControlBar v1.6.0` 顶栏切换 **「音效工坊」** 标签，或右键状态栏图标展开 **「🎛 音效」** 子菜单，即可 0.15 秒免密码切换全部 13 套预设、拖动 **魔力增响 / 低音厚度 / 高音柔化 / 空间声场** 四维滑块、手调 10 段 EQ 推子并保存/调用个人自定义预设。
 3. **WSA8845 硬件模拟增益真值表（供阶段二内核解封参考）**：
    - 核对主线 `wsa884x.c` 确认寄存器 `0x34B1 (DRE_CTL_1)` 为**反相编码**（`dB = (14 - code) * 1.5`）：`0x12 = -6.0 dB`（当前内核默认）、`0x0E = 0.0 dB`、`0x0C = +3.0 dB`、`0x08 = +9.0 dB`。待切 Ubuntu 编译部署阶段二内核后，即可在 macOS 下通过 `debug.x1e_audio_woofer_pa_db`（默认 `+3.0 dB`，上限 `+9.0 dB`）与 `debug.x1e_audio_tweeter_pa_db`（默认 `0.0 dB`，上限 `+3.0 dB`）独立释放硬件纯模拟推力。
+
+---
+
+### 2026-12-29 v2.3.0 架构根治更新（彻底解决跨深睡 + 多客户端并发爆音/回音）
+
+1. **故障现象与实机根因**：
+   - 经历跨夜深度睡眠唤醒，或同时开启多个占用音频上下文的进程（如 `UURemote` + `Google Chrome` + 微信/系统提示音）时，播放视频出现连续爆音与延迟回音。
+   - 根因定位：
+     1. macOS `coreaudiod` 为不同 `HALS_IOContext` 在独立实时线程并发调用 `WriteMix`；旧版全局单一无锁 `gDsp` 发生数据竞争，且 `t < gLastOutEndTime` 判定导致每 10 ms 周期强行重置 Biquad/Lookahead 滤波器并触发 5 ms 淡入，产生锯齿爆音；
+     2. 旧版先各自过非线性 DSP（高增益 DRC + 限幅）再用 `satAddS16` 累加写入共享环 `gOut`，两路叠加直接削波，且滞后/错位包残留于 65536 帧环中在 1.365 秒后循环重放形成回音；
+     3. 跨深睡期间 `mach_absolute_time()` 暂停而 `mach_continuous_time()` 持续走表，常驻客户端未释放导致 `gRawUsers` 未归零，`GetZeroTimeStamp()` 的 `*seed` 未递增，旧上下文沿用睡前时钟错位写入。
+2. **根治架构（纯用户态 `X1EAudio.driver` 热部署，零内核改动）**：
+   - **Pre-DSP Float32 时间轴混音母线 + `memcpy` 覆写 `gOut`**：所有并发客户端先在 `gOutMixLock` 保护下的 65536 帧 Float32 混音环中线性无损求和，按双保险单调水位（32 ms 零额外延迟汇聚窗 + 80 ms 防内核欠载硬底线 + 120 ms 假死客户端自动剔除）唯一一次经由 4ch DSP 处理后直接 `memcpy` 覆写内核 `gOut`（彻底废弃 `satAddS16`）。
+   - **跨深睡唤醒与内核流重启自动重锚**：在 `GetZeroTimeStamp`、`DoIOOperation` 与后台 150 ms 监视线程实时检测 `mach_continuous_time() - mach_absolute_time()` 跃增（>50 ms）及内核 `X1EAudioOutputRunning` 跌落重启，立即在叶锁 `gClockLock` 下原子刷新双设备时钟锚点与 `*seed`、清空混音环并拦截过期错位时间戳包。
+   - **降噪麦多客户端并发锁**：为 `kNsDevice` 增加 `gNsIoLock` 并联动 `gWakeEpoch` 重锚。
+3. **验证与部署记录**：
+   - 离线验证：DSP 7/7 + HAL/RNNoise 10/10（ASan + UBSan + ThreadSanitizer 全绿，0 竞争、0 警告）；
+   - 实机验证：`X1EAudio.driver`（`arm64e + arm64`，SHA-256 `bc3c7590caa39baead254e5ea7471669b1f8cae4313b00923b5dd69238a6def3`）部署至 Yoga Slim 7x，4 路并发播放 0 Overload、0 `periodErr`、0 `paFail`。

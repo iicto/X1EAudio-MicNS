@@ -20,6 +20,7 @@
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <math.h>
+#include <os/lock.h>
 #include <os/log.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -88,20 +89,174 @@ static Float32  gInVolume          = 1.00f; /* 标准输入音量：默认单位
 static Boolean  gInMuted           = false; /* 标准输入静音：与全局闭麦 mic_mute 叠加生效 */
 static Boolean  gOut4Ch            = false; /* true=已与内核握手开启 4 通道直传 [LW, LT, RW, RT] */
 static Float64  gHostTicksPerFrame = 0.0;
-static uint64_t gZeroOrigin        = 0;
-static uint64_t gZeroSeed          = 0;
 
-/* 输出 4 通道 DSP 无锁双缓冲配置与状态 */
-static X1EDspConfig gDspCfgSlot[2];
-static atomic_uint  gDspCfgIdx      = 0u;
-static atomic_uint  gDspCfgGen      = 1u;
-static X1EDspState  gDsp;
-static Boolean      gDspInited      = false;
+/* 时钟与跨深睡/内核重启重锚状态（严格叶锁 gClockLock，锁序: gLock -> gOutMixLock/gNsIoLock -> gClockLock） */
+static os_unfair_lock gClockLock            = OS_UNFAIR_LOCK_INIT;
+static uint64_t       gZeroOrigin           = 0;
+static uint64_t       gZeroSeed             = 0;
+static uint64_t       gNsAnchorHost         = 0;
+static uint64_t       gNsSeed               = 0;
+static Boolean        gSleepBaselineValid   = false;
+static uint64_t       gLastSleepDelta       = 0;
+static Boolean        gKernelOutWasRunning  = false;
+static Boolean        gKernelOutDropped     = false;
+static atomic_uint_least64_t gWakeEpoch     = 0;
+
+/* 输出 4 通道 DSP 无锁双缓冲配置 + Pre-DSP Float32 时间轴混音母线状态（受 gOutMixLock 保护） */
+static X1EDspConfig   gDspCfgSlot[2];
+static atomic_uint    gDspCfgIdx      = 0u;
+static atomic_uint    gDspCfgGen      = 1u;
+static X1EDspState    gDsp;
+static Boolean        gDspInited      = false;
 #ifndef X1E_MICNS_TEST_IO
-static atomic_bool  gWatcherStarted = false;
+static atomic_bool    gWatcherStarted = false;
 #endif
-static Boolean      gHasLastOutTime = false;
-static uint64_t     gLastOutEndTime = 0ULL;
+
+enum {
+    kMixRingFrames   = X1E_AUDIO_RING_FRAMES,
+    kMixRingMask     = X1E_AUDIO_RING_FRAMES - 1u,
+    kMaxOutClients   = 16u
+};
+_Static_assert((kMixRingFrames & kMixRingMask) == 0u, "kMixRingFrames 必须为 2 的幂");
+
+typedef struct {
+    UInt32   client_id;
+    uint64_t last_end;
+    uint64_t last_host;
+    UInt32   last_frames;
+    Boolean  active;
+} X1EOutClientSlot;
+
+static os_unfair_lock   gOutMixLock          = OS_UNFAIR_LOCK_INIT;
+static Float32          gMixRing[kMixRingFrames * 2u];
+static X1EOutClientSlot gOutClients[kMaxOutClients];
+static Boolean          gMixValid            = false;
+static uint64_t         gMixCommitPos        = 0ULL;
+static uint64_t         gMixHighWater        = 0ULL;
+static uint64_t         gOutAppliedWakeEpoch = 0ULL;
+
+/* 降噪设备实时 IO 并发锁与唤醒同步纪元 */
+static os_unfair_lock   gNsIoLock            = OS_UNFAIR_LOCK_INIT;
+static uint64_t         gNsAppliedWakeEpoch  = 0ULL;
+
+#ifdef X1E_MICNS_TEST_IO
+extern uint64_t (*x1e_test_abs_time_fn)(void);
+extern uint64_t (*x1e_test_cont_time_fn)(void);
+static inline uint64_t hostAbsTime(void) {
+    return x1e_test_abs_time_fn ? x1e_test_abs_time_fn() : mach_absolute_time();
+}
+static inline uint64_t hostContTime(void) {
+    return x1e_test_cont_time_fn ? x1e_test_cont_time_fn() : mach_continuous_time();
+}
+#else
+static inline uint64_t hostAbsTime(void)  { return mach_absolute_time(); }
+static inline uint64_t hostContTime(void) { return mach_continuous_time(); }
+#endif
+
+static inline uint64_t hostToFrames(uint64_t host, uint64_t anchor) {
+    if (host <= anchor || gHostTicksPerFrame <= 0.0) return 0ULL;
+    return (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame);
+}
+
+/* 清空用户态 Pre-DSP 混音环区间（调用前必须持有 gOutMixLock） */
+static void resetOutputMixerLocked(Boolean resetDsp) {
+    if (gMixValid && gMixHighWater > gMixCommitPos) {
+        const uint64_t span = gMixHighWater - gMixCommitPos;
+        if (span >= kMixRingFrames) {
+            memset(gMixRing, 0, sizeof(gMixRing));
+        } else {
+            uint64_t p = gMixCommitPos;
+            uint64_t rem = span;
+            while (rem > 0ULL) {
+                const uint32_t idx = (uint32_t)p & kMixRingMask;
+                const uint32_t chunk = (idx + rem > kMixRingFrames) ? (kMixRingFrames - idx) : (uint32_t)rem;
+                memset(gMixRing + 2u * idx, 0, (size_t)chunk * 2u * sizeof(Float32));
+                p += chunk;
+                rem -= chunk;
+            }
+        }
+    } else if (!gMixValid) {
+        memset(gMixRing, 0, sizeof(gMixRing));
+    }
+    memset(gOutClients, 0, sizeof(gOutClients));
+    gMixValid     = false;
+    gMixCommitPos = 0ULL;
+    gMixHighWater = 0ULL;
+    if (resetDsp && gDspInited) {
+        x1e_dsp_reset_state(&gDsp);
+    }
+}
+
+/* 检测系统跨深睡唤醒（mach_continuous_time - mach_absolute_time 跃增）或内核音频输出硬重启。
+ * 一旦命中立即重锚 ZeroTimeStamp 并递增 seed 与 gWakeEpoch，迫使所有常驻 CoreAudio HALS_IOContext 重新同步。 */
+static void checkWakeOrKernelRestart(void) {
+    const uint64_t absT  = hostAbsTime();
+    const uint64_t contT = hostContTime();
+    const uint64_t delta = (contT >= absT) ? (contT - absT) : 0ULL;
+    const uint64_t wakeThresh = (gHostTicksPerFrame > 0.0)
+                                    ? (uint64_t)(gHostTicksPerFrame * kRate * 0.05) /* 50 ms 睡眠跃变阈值 */
+                                    : 1200000ULL;
+    const uint32_t st = gControl ? __atomic_load_n(&gControl->state, __ATOMIC_ACQUIRE) : 0u;
+    const unsigned rawUsers = atomic_load_explicit(&gRawUsers, memory_order_acquire);
+
+    Boolean wokeFromSleep      = false;
+    Boolean kernelOutRestarted = false;
+    uint64_t sleepJumpTicks    = 0ULL;
+    uint64_t newSeed           = 0ULL;
+
+    os_unfair_lock_lock(&gClockLock);
+    if (!gSleepBaselineValid) {
+        gLastSleepDelta     = delta;
+        gSleepBaselineValid = true;
+    } else if (delta > gLastSleepDelta && (delta - gLastSleepDelta) >= wakeThresh) {
+        wokeFromSleep   = true;
+        sleepJumpTicks  = delta - gLastSleepDelta;
+        gLastSleepDelta = delta;
+    } else if (delta < gLastSleepDelta) {
+        gLastSleepDelta = delta;
+    }
+
+    if (rawUsers > 0u && gControl) {
+        const Boolean runningNow = (st & X1EAudioOutputRunning) != 0u;
+        if (gKernelOutWasRunning && !runningNow) {
+            gKernelOutDropped    = true;
+            gKernelOutWasRunning = false;
+        } else if (!gKernelOutWasRunning && runningNow) {
+            if (gKernelOutDropped) {
+                kernelOutRestarted = true;
+                gKernelOutDropped  = false;
+            }
+            gKernelOutWasRunning = true;
+        }
+    } else {
+        gKernelOutWasRunning = false;
+        gKernelOutDropped    = false;
+    }
+
+    if (wokeFromSleep || kernelOutRestarted) {
+        if (gControl) {
+            const uint64_t anchor = gControl->out_anchor_host;
+            gZeroOrigin = hostToFrames(absT, anchor);
+        }
+        gZeroSeed++;
+        newSeed = gZeroSeed;
+        if (wokeFromSleep) {
+            gNsAnchorHost = absT;
+            gNsSeed++;
+        }
+        atomic_fetch_add_explicit(&gWakeEpoch, 1ULL, memory_order_acq_rel);
+    }
+    os_unfair_lock_unlock(&gClockLock);
+
+    if (wokeFromSleep || kernelOutRestarted) {
+        const double sleepMs = (gHostTicksPerFrame > 0.0)
+                                   ? ((double)sleepJumpTicks / (gHostTicksPerFrame * kRate) * 1000.0)
+                                   : 0.0;
+        os_log(gLog ? gLog : OS_LOG_DEFAULT,
+               "X1EAudioHAL: 检测到跨睡眠/内核流重启 (sleep_ms=%.1f kernel_restart=%u rawUsers=%u)，已重锚时钟 seed=%llu",
+               sleepMs, kernelOutRestarted ? 1u : 0u, rawUsers, (unsigned long long)newSeed);
+    }
+}
 
 /* 优先读取免密码共享路径 /Users/Shared/X1EAudio/dsp.json，回退系统级 /Library/Preferences/com.x1e.audio.dsp.json */
 static const char *resolveDspConfigPath(struct stat *out_st) {
@@ -202,6 +357,7 @@ static void *dspConfigWatcherThread(void *arg) {
 
     for (;;) {
         usleep(150000u); /* 每 150 ms 轻量化轮询配置文件，实现仿 SoundSource 实时丝滑热切换 */
+        checkWakeOrKernelRestart();
         const char *cur_path = resolveDspConfigPath(&st);
         if (cur_path) {
             if (cur_path != last_path ||
@@ -281,9 +437,7 @@ static void ensureDspInit(void) {
 #endif
 }
 
-/* 降噪设备 (kNsDevice) 运行期缓冲与时钟状态（gNsCore / gNsActive 声明见上文） */
-static uint64_t    gNsAnchorHost = 0;
-static uint64_t    gNsSeed       = 0;
+/* 降噪设备 (kNsDevice) 运行期缓冲状态（时钟锚点 gNsAnchorHost/gNsSeed 由 gClockLock 保护） */
 static float       gNsRing[kNsRingFrames + kNsProduceFrames - 1u];
 static uint64_t    gNsProducedStart = 0;
 static uint64_t    gNsProducedEnd   = 0;
@@ -292,7 +446,7 @@ static UInt64      gNsIoCycles      = 0;
 static uint64_t    gNsNextTick      = 0;
 
 static uint64_t ticksNow(void) {
-    return mach_absolute_time();
+    return hostAbsTime();
 }
 
 static double ticksToUs(uint64_t t) {
@@ -325,10 +479,83 @@ static int connectService(void) {
     gControl = x1e_test_ctl;
     gOut     = x1e_test_out;
     gIn      = x1e_test_in;
+    gOut4Ch  = ((gControl->reserved0 & X1E_AUDIO_CAP_OUT4CH) != 0u);
     if (gControl->ticks_per_frame_q32) {
         gHostTicksPerFrame = (Float64)gControl->ticks_per_frame_q32 / 4294967296.0;
     }
     return 0;
+}
+
+void x1e_plugin_test_reset(void) {
+    pthread_mutex_lock(&gLock);
+    atomic_store(&gRawUsers, 0u);
+    atomic_store(&gNsUsers, 0u);
+    atomic_store(&gNsActive, 0);
+    gControl = NULL;
+    gOut     = NULL;
+    gIn      = NULL;
+    gOut4Ch  = false;
+    gVolume  = 1.0f; /* 单测中默认满增益便于验证波形幅值 */
+    gMuted   = false;
+    gInVolume = 1.0f;
+    gInMuted  = false;
+    gDspInited = false;
+    os_unfair_lock_lock(&gOutMixLock);
+    memset(gMixRing, 0, sizeof(gMixRing));
+    memset(gOutClients, 0, sizeof(gOutClients));
+    gMixValid = false;
+    gMixCommitPos = 0ULL;
+    gMixHighWater = 0ULL;
+    gOutAppliedWakeEpoch = 0ULL;
+    os_unfair_lock_unlock(&gOutMixLock);
+    os_unfair_lock_lock(&gNsIoLock);
+    if (gNsCore.st) x1e_micns_free(&gNsCore);
+    gNsCoreInited = 0;
+    gNsProducedValid = 0;
+    gNsProducedStart = 0;
+    gNsProducedEnd   = 0;
+    memset(gNsRing, 0, sizeof(gNsRing));
+    gNsAppliedWakeEpoch = 0ULL;
+    os_unfair_lock_unlock(&gNsIoLock);
+    os_unfair_lock_lock(&gClockLock);
+    gZeroOrigin = 0ULL;
+    gZeroSeed   = 0ULL;
+    gNsAnchorHost = 0ULL;
+    gNsSeed       = 0ULL;
+    gSleepBaselineValid  = false;
+    gLastSleepDelta      = 0ULL;
+    gKernelOutWasRunning = false;
+    gKernelOutDropped    = false;
+    atomic_store(&gWakeEpoch, 0ULL);
+    os_unfair_lock_unlock(&gClockLock);
+    pthread_mutex_unlock(&gLock);
+}
+
+void x1e_plugin_test_set_dsp_config(const X1EDspConfig *cfg) {
+    if (!cfg) return;
+    const uint32_t cur  = atomic_load_explicit(&gDspCfgIdx, memory_order_relaxed) & 1u;
+    const uint32_t next = cur ^ 1u;
+    gDspCfgSlot[next] = *cfg;
+    atomic_store_explicit(&gDspCfgIdx, next, memory_order_release);
+    atomic_fetch_add_explicit(&gDspCfgGen, 1u, memory_order_release);
+}
+
+uint32_t x1e_plugin_test_dsp_fade_rem(void) {
+    os_unfair_lock_lock(&gOutMixLock);
+    const uint32_t rem = gDsp.fade_rem;
+    os_unfair_lock_unlock(&gOutMixLock);
+    return rem;
+}
+
+uint64_t x1e_plugin_test_mix_commit_pos(void) {
+    os_unfair_lock_lock(&gOutMixLock);
+    const uint64_t pos = gMixCommitPos;
+    os_unfair_lock_unlock(&gOutMixLock);
+    return pos;
+}
+
+uint64_t x1e_plugin_test_wake_epoch(void) {
+    return atomic_load_explicit(&gWakeEpoch, memory_order_acquire);
 }
 
 static kern_return_t callSel(uint32_t selector) {
@@ -992,31 +1219,45 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
         const unsigned nsPrev  = atomic_load(&gNsUsers);
         if (rawPrev == 0u) {
             ensureDspInit();
-            gHasLastOutTime = false;
-            const uint32_t st = gControl->state;
+            const uint32_t st = __atomic_load_n(&gControl->state, __ATOMIC_ACQUIRE);
             /* 每次开启输出前重申 4ch 握手，防止 killall coreaudiod 时旧进程延迟 clientClose() 误清零内核 out4chActive */
             if (gOut4Ch) (void)callSel(X1EAudioEnableOut4Ch);
             if (st & X1EAudioOutputReady) (void)callSel(X1EAudioStartOutput);
             /* 仅当降噪麦尚未开启输入采集时触发 StartInput */
             if (nsPrev == 0u && (st & X1EAudioInputReady)) (void)callSel(X1EAudioStartInput);
-            const uint64_t host   = mach_absolute_time();
+
+            const uint64_t host   = hostAbsTime();
+            const uint64_t contT  = hostContTime();
             const uint64_t anchor = gControl->out_anchor_host;
-            gZeroOrigin = (host > anchor && gHostTicksPerFrame > 0.0)
-                              ? (uint64_t)((Float64)(host - anchor) / gHostTicksPerFrame)
-                              : 0ULL;
+            const uint64_t origin = hostToFrames(host, anchor);
+            os_unfair_lock_lock(&gOutMixLock);
+            resetOutputMixerLocked(true);
+            gOutAppliedWakeEpoch = atomic_load_explicit(&gWakeEpoch, memory_order_acquire);
+            os_unfair_lock_unlock(&gOutMixLock);
+
+            os_unfair_lock_lock(&gClockLock);
+            gZeroOrigin          = origin;
             gZeroSeed++;
+            gLastSleepDelta      = (contT >= host) ? (contT - host) : 0ULL;
+            gSleepBaselineValid  = true;
+            gKernelOutWasRunning = ((st & X1EAudioOutputRunning) != 0u);
+            gKernelOutDropped    = false;
+            os_unfair_lock_unlock(&gClockLock);
         }
         atomic_store(&gRawUsers, rawPrev + 1u);
     } else {
         /* kNsDevice：只管理输入通道与 RNNoise，绝不干扰扬声器输出 */
         const unsigned rawPrev = atomic_load(&gRawUsers);
         const unsigned nsPrev  = atomic_load(&gNsUsers);
-        const uint32_t st      = gControl->state;
+        const uint32_t st      = __atomic_load_n(&gControl->state, __ATOMIC_ACQUIRE);
         if (!gIn || !(st & X1EAudioInputReady)) {
             r = kAudioHardwareNotRunningError;
         } else {
             if (nsPrev == 0u) {
                 if (rawPrev == 0u) (void)callSel(X1EAudioStartInput);
+                const uint64_t host  = hostAbsTime();
+                const uint64_t contT = hostContTime();
+                os_unfair_lock_lock(&gNsIoLock);
                 gNsCore.bypass   = NS_BYPASS;
                 gNsCore.mix_mode = resolveMixMode();
                 if (x1e_micns_start(&gNsCore, gControl, gIn) != 0) {
@@ -1034,8 +1275,17 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cl
                 memset(gNsRing, 0, sizeof(gNsRing));
                 gNsIoCycles   = 0;
                 gNsNextTick   = 0;
-                gNsAnchorHost = mach_absolute_time();
+                gNsAppliedWakeEpoch = atomic_load_explicit(&gWakeEpoch, memory_order_acquire);
+                os_unfair_lock_unlock(&gNsIoLock);
+
+                os_unfair_lock_lock(&gClockLock);
+                gNsAnchorHost       = host;
                 gNsSeed++;
+                if (!gSleepBaselineValid) {
+                    gLastSleepDelta     = (contT >= host) ? (contT - host) : 0ULL;
+                    gSleepBaselineValid = true;
+                }
+                os_unfair_lock_unlock(&gClockLock);
                 atomic_store(&gNsActive, 1);
             }
             atomic_store(&gNsUsers, nsPrev + 1u);
@@ -1059,7 +1309,23 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
         if (rawCur > 0u) {
             const unsigned rawNext = rawCur - 1u;
             atomic_store(&gRawUsers, rawNext);
+            os_unfair_lock_lock(&gOutMixLock);
             if (rawNext == 0u) {
+                resetOutputMixerLocked(false);
+            } else {
+                /* 仅注销该已停客户端的活跃槽位，避免拖慢其余并发客户端的水位推进 */
+                for (uint32_t i = 0; i < kMaxOutClients; ++i) {
+                    if (gOutClients[i].active && gOutClients[i].client_id == client) {
+                        gOutClients[i].active = false;
+                    }
+                }
+            }
+            os_unfair_lock_unlock(&gOutMixLock);
+            if (rawNext == 0u) {
+                os_unfair_lock_lock(&gClockLock);
+                gKernelOutWasRunning = false;
+                gKernelOutDropped    = false;
+                os_unfair_lock_unlock(&gClockLock);
                 (void)callSel(X1EAudioStopOutput);
                 /* 若降噪麦仍在使用中，保留硬件录音通道继续运行 */
                 if (atomic_load(&gNsUsers) == 0u) {
@@ -1074,8 +1340,13 @@ static OSStatus StopIO(AudioServerPlugInDriverRef d, AudioObjectID o, UInt32 cli
             atomic_store(&gNsUsers, nsNext);
             if (nsNext == 0u) {
                 atomic_store(&gNsActive, 0);
+                os_unfair_lock_lock(&gNsIoLock);
                 reportNsStats("stop");
                 x1e_micns_free(&gNsCore);
+                gNsProducedValid = 0;
+                gNsProducedStart = 0;
+                gNsProducedEnd   = 0;
+                os_unfair_lock_unlock(&gNsIoLock);
                 /* 仅当原设备也不再活跃时才停硬件输入，绝不触碰扬声器输出 */
                 if (atomic_load(&gRawUsers) == 0u) {
                     (void)callSel(X1EAudioStopInput);
@@ -1094,29 +1365,40 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef d, AudioObjectID o, 
                                  Float64 *sampleTime, UInt64 *hostTime, UInt64 *seed) {
     (void)d; (void)client;
     if (gHostTicksPerFrame <= 0.0) return kAudioHardwareNotRunningError;
+    checkWakeOrKernelRestart();
 
     if (o == kNsDevice) {
         if (!atomic_load(&gNsActive)) return kAudioHardwareNotRunningError;
-        const uint64_t now    = mach_absolute_time();
+        os_unfair_lock_lock(&gClockLock);
+        const uint64_t nsAnchor = gNsAnchorHost;
+        const uint64_t nsSeed   = gNsSeed;
+        os_unfair_lock_unlock(&gClockLock);
+
+        const uint64_t now    = hostAbsTime();
         const Float64  period = gHostTicksPerFrame * (Float64)kNsZeroPeriod;
-        const uint64_t wraps  = (now > gNsAnchorHost)
-                                    ? (uint64_t)((Float64)(now - gNsAnchorHost) / period)
+        const uint64_t wraps  = (now > nsAnchor)
+                                    ? (uint64_t)((Float64)(now - nsAnchor) / period)
                                     : 0ULL;
         *sampleTime = (Float64)(wraps * (uint64_t)kNsZeroPeriod);
-        *hostTime   = gNsAnchorHost + (uint64_t)((Float64)wraps * period);
-        *seed       = 1ULL + gNsSeed;
+        *hostTime   = nsAnchor + (uint64_t)((Float64)wraps * period);
+        *seed       = 1ULL + nsSeed;
         return 0;
     }
 
     if (!gControl) return kAudioHardwareNotRunningError;
+    os_unfair_lock_lock(&gClockLock);
+    const uint64_t zeroOrigin = gZeroOrigin;
+    const uint64_t zeroSeed   = gZeroSeed;
+    os_unfair_lock_unlock(&gClockLock);
+
     const uint64_t anchor = gControl->out_anchor_host;
-    const uint64_t now    = mach_absolute_time();
+    const uint64_t now    = hostAbsTime();
     const Float64  period = gHostTicksPerFrame * (Float64)kZeroPeriod;
-    const uint64_t origin = anchor + (uint64_t)((Float64)gZeroOrigin * gHostTicksPerFrame);
+    const uint64_t origin = anchor + (uint64_t)((Float64)zeroOrigin * gHostTicksPerFrame);
     const uint64_t wraps  = (now > origin) ? (uint64_t)((Float64)(now - origin) / period) : 0ULL;
-    *sampleTime = (Float64)(gZeroOrigin + wraps * (uint64_t)kZeroPeriod);
+    *sampleTime = (Float64)(zeroOrigin + wraps * (uint64_t)kZeroPeriod);
     *hostTime   = origin + (uint64_t)((Float64)wraps * period);
-    *seed       = 1ULL + gZeroSeed;
+    *seed       = 1ULL + zeroSeed;
     return 0;
 }
 
@@ -1139,16 +1421,60 @@ static OSStatus BeginIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, 
     return 0;
 }
 
-/* 有符号 16 位饱和累加（支持多客户端在同一采样窗口无损混音，不互相覆盖丢音） */
-static inline int16_t satAddS16(int16_t a, int16_t b) {
-    int32_t s = (int32_t)a + (int32_t)b;
-    if (s >  32767) return  32767;
-    if (s < -32768) return -32768;
-    return (int16_t)s;
+/* 将 [gMixCommitPos, target) 从 Pre-DSP 混音环送入唯一单例 4ch DSP 并直接覆写内核共享环 gOut，
+ * 随后清零已消费的 gMixRing 槽位（调用前必须持有 gOutMixLock）。 */
+static void drainMixRingToKernelLocked(uint64_t target, Float32 g, X1EAudioDiag *diag) {
+    const UInt32 kChunk = 128u;
+    int16_t tmp4[128u * 4u];
+    int16_t tmp2[128u * 2u];
+    Float32 peak = 0.0f;
+    Float32 chPeak[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    const Boolean out4Ch = gOut4Ch;
+
+    while (gMixCommitPos < target) {
+        const uint64_t rem = target - gMixCommitPos;
+        UInt32 n = (rem > kChunk) ? kChunk : (UInt32)rem;
+        const uint32_t idx = (uint32_t)gMixCommitPos & kMixRingMask;
+        if (idx + n > kMixRingFrames) {
+            n = kMixRingFrames - idx;
+        }
+
+        const Float32 *mixSrc = gMixRing + 2u * idx;
+        if (out4Ch) {
+            x1e_dsp_process_4ch(&gDsp, mixSrc, n, g, tmp4);
+            memcpy(gOut + 4u * idx, tmp4, (size_t)n * 4u * sizeof(int16_t));
+        } else {
+            /* 连接到旧内核时的 2ch 降级模式 */
+            x1e_dsp_process_2ch_fallback(&gDsp, mixSrc, n, g, tmp2);
+            memcpy(gOut + 2u * idx, tmp2, (size_t)n * 2u * sizeof(int16_t));
+        }
+        /* 消费完毕立即清零这段混音母线，严格维持“未写槽位永为 0.0f”不变量 */
+        memset(gMixRing + 2u * idx, 0, (size_t)n * 2u * sizeof(Float32));
+
+        for (uint32_t c = 0; c < 4u; ++c) {
+            if (gDsp.ch_peak[c] > chPeak[c]) chPeak[c] = gDsp.ch_peak[c];
+            if (gDsp.ch_peak[c] > peak) peak = gDsp.ch_peak[c];
+        }
+        gMixCommitPos += n;
+    }
+
+    const uint32_t pk = (uint32_t)(fminf(peak, 1.0f) * 32767.0f);
+    if (pk > diag->mix_peak) diag->mix_peak = pk;
+    diag->dsp_active       = gDsp.cfg.bypass ? 0u : (out4Ch ? 1u : 2u);
+    diag->dsp_preset_id    = gDsp.cfg.preset_id;
+    diag->dsp_cfg_gen      = gDsp.applied_gen;
+    diag->dsp_limiter_hits = gDsp.limiter_hits;
+    for (uint32_t c = 0; c < 4u; ++c) {
+        diag->dsp_ch_peak[c] = (uint32_t)(fminf(chPeak[c], 1.0f) * 32767.0f);
+    }
+    if (gMixCommitPos > gControl->out_written) {
+        gControl->out_written = gMixCommitPos;
+    }
+    gControl->out_written_host = hostAbsTime();
 }
 
-/* 按样本时间索引填充降噪输出环 [gNsProducedEnd, end)，保证多客户端读取同一时间窗口一致 */
-static void nsProduce(uint64_t end) {
+/* 按样本时间索引填充降噪输出环 [gNsProducedEnd, end)，保证多客户端读取同一时间窗口一致（调用前须持有 gNsIoLock） */
+static void nsProduceLocked(uint64_t end) {
     while (gNsProducedEnd < end) {
         const uint32_t at        = (uint32_t)gNsProducedEnd & (kNsRingFrames - 1u);
         const uint64_t remaining = end - gNsProducedEnd;
@@ -1164,8 +1490,10 @@ static void nsProduce(uint64_t end) {
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, AudioObjectID stream,
                               UInt32 client, UInt32 op, UInt32 frames,
                               const AudioServerPlugInIOCycleInfo *info, void *mainBuf, void *secBuf) {
-    (void)d; (void)client; (void)secBuf;
+    (void)d; (void)secBuf;
     if (!mainBuf || !frames) return 0;
+
+    checkWakeOrKernelRestart();
 
     /* 降噪设备实时输入路径 */
     if (o == kNsDevice) {
@@ -1177,7 +1505,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
             return 0;
         }
         const Float64 t = info->mInputTime.mSampleTime;
-        if (!(t >= 0.0 && t < 0x1p64)) {
+        if (!(t >= 0.0 && t < 4503599627370496.0)) {
             memset(dst, 0, (size_t)frames * sizeof(*dst));
             return 0;
         }
@@ -1187,6 +1515,21 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
             return 0;
         }
         const uint64_t end = start + frames;
+
+        os_unfair_lock_lock(&gNsIoLock);
+        if (!atomic_load(&gNsActive)) {
+            os_unfair_lock_unlock(&gNsIoLock);
+            memset(dst, 0, (size_t)frames * sizeof(*dst));
+            return 0;
+        }
+        const uint64_t wakeEp = atomic_load_explicit(&gWakeEpoch, memory_order_acquire);
+        if (wakeEp != gNsAppliedWakeEpoch) {
+            gNsProducedValid    = 0;
+            gNsProducedStart    = 0;
+            gNsProducedEnd      = 0;
+            memset(gNsRing, 0, sizeof(gNsRing));
+            gNsAppliedWakeEpoch = wakeEp;
+        }
         /* 无锁检查 150ms 热更新版本号，将最新降噪强度/增益/VAD门限/静音实时同步到 gNsCore */
         const uint32_t micGen = atomic_load_explicit(&gDspCfgGen, memory_order_acquire);
         if (micGen != gNsCore.applied_gen) {
@@ -1200,7 +1543,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
             gNsProducedStart = gNsProducedEnd = start;
             gNsProducedValid = 1;
         }
-        if (end > gNsProducedEnd) nsProduce(end);
+        if (end > gNsProducedEnd) nsProduceLocked(end);
         if (gNsProducedEnd - gNsProducedStart > kNsRingFrames) {
             gNsProducedStart = gNsProducedEnd - kNsRingFrames;
         }
@@ -1209,13 +1552,14 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
             dst[i] = (s >= gNsProducedStart) ? gNsRing[(uint32_t)s & (kNsRingFrames - 1u)] : 0.0f;
         }
         ++gNsIoCycles;
-        const uint64_t now = mach_absolute_time();
+        const uint64_t now = hostAbsTime();
         if (!gNsNextTick) {
             gNsNextTick = now + (uint64_t)(gHostTicksPerFrame * kRate * 2.0);
         } else if (now >= gNsNextTick) {
             reportNsStats(gNsCore.s.reads < 400u ? "first" : "tick");
             gNsNextTick = now + (uint64_t)(gHostTicksPerFrame * kRate * 30.0);
         }
+        os_unfair_lock_unlock(&gNsIoLock);
         return 0;
     }
 
@@ -1223,76 +1567,168 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID o, Aud
     if (!gControl || !info) return 0;
     X1EAudioDiag *diag = (X1EAudioDiag *)((uint8_t *)gControl + X1E_AUDIO_DIAG_OFFSET);
     if (op == kAudioServerPlugInIOOperationWriteMix && stream == kOutStream && gOut) {
-        const Float32 *src = (const Float32 *)mainBuf;
-        uint64_t t = (uint64_t)info->mOutputTime.mSampleTime;
-        const Float32 g = outputGain();
+        const Float64 stSample = info->mOutputTime.mSampleTime;
+        if (!(stSample >= 0.0 && stSample < 4503599627370496.0) || frames > kMixRingFrames / 2u) {
+            diag->overlaps += 1u;
+            return 0;
+        }
+        const uint64_t t       = (uint64_t)stSample;
+        const uint64_t end     = t + frames;
+        const uint64_t nowHost = hostAbsTime();
+        const uint64_t nowFrame = hostToFrames(nowHost, gControl->out_anchor_host);
+        const uint64_t lead     = (uint64_t)latencyFrames();
+        const uint64_t safety   = lead + 2ULL * (uint64_t)X1E_AUDIO_PERIOD_FRAMES;
 
-        /* 无锁检查热更新配置版本号（仅 1 次 atomic acquire） */
+        /* 时间戳合理性窗口守卫：拦截跨深睡刚醒时旧 HALS_IOContext 带入的过期/极端错位时间戳，
+         * 防止写入已被内核读走的旧槽位造成 1.365 秒循环回音 */
+        if (end <= nowFrame || t > nowFrame + safety + 24000ULL) {
+            diag->overlaps += 1u;
+            return 0;
+        }
+
+        const Float32 *src = (const Float32 *)mainBuf;
+        const Float32  g   = outputGain();
+
+        os_unfair_lock_lock(&gOutMixLock);
+
+        /* 1. 响应系统深睡唤醒或内核输出硬重启：清空混音环并重置 DSP 滤波器状态 */
+        const uint64_t wakeEp = atomic_load_explicit(&gWakeEpoch, memory_order_acquire);
+        if (wakeEp != gOutAppliedWakeEpoch) {
+            resetOutputMixerLocked(true);
+            gOutAppliedWakeEpoch = wakeEp;
+            diag->gaps += 1u;
+        }
+
+        /* 2. 无锁检查 150ms 热更新配置版本号 */
         const uint32_t gen = atomic_load_explicit(&gDspCfgGen, memory_order_acquire);
         if (gen != gDsp.applied_gen) {
             const uint32_t idx = atomic_load_explicit(&gDspCfgIdx, memory_order_acquire) & 1u;
             const X1EDspConfig cfg = gDspCfgSlot[idx];
             x1e_dsp_apply_config(&gDsp, &cfg, gen);
-        } else if (!gHasLastOutTime || t < gLastOutEndTime || (t - gLastOutEndTime) > 4800ULL) {
-            /* 仅在首次启动或发生 >100 ms 流跳变/重启时重置滤波器并 5 ms 淡入，避免微小时间抖动误触发破音 */
-            x1e_dsp_reset_state(&gDsp);
         }
 
-        /* 固定栈缓冲 128 帧分块执行双精度 DSP（实时线程零堆分配、零锁） */
-        const UInt32 kChunk = 128u;
-        int16_t tmp4[128u * 4u];
-        int16_t tmp2[128u * 2u];
-        UInt32 done = 0u;
-        Float32 peak = 0.0f;
-        Float32 chPeak[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+        /* 3. 判定初始化或真实流大跳变（>100 ms 前向断层，或提交游标本身异常滞留远未来）；
+         *    多客户端在同一窗口重叠写入绝不重置 DSP！ */
+        const Boolean cursorFarFuture = gMixValid && (gMixCommitPos > nowFrame + safety + 16384ULL);
+        const Boolean forwardJump     = gMixValid && (t > gMixHighWater + 4800ULL);
+        if (!gMixValid || forwardJump || cursorFarFuture) {
+            resetOutputMixerLocked(true);
+            const uint64_t basePos = (t < nowFrame) ? nowFrame : t;
+            gMixValid     = true;
+            gMixCommitPos = basePos;
+            gMixHighWater = basePos;
+            if (forwardJump || cursorFarFuture) diag->gaps += 1u;
+        }
 
-        while (done < frames) {
-            const UInt32 n = (frames - done > kChunk) ? kChunk : (frames - done);
-            if (gOut4Ch) {
-                x1e_dsp_process_4ch(&gDsp, src + 2u * done, n, g, tmp4);
-                for (UInt32 i = 0; i < n; ++i) {
-                    int16_t *dst = gOut + 4u * ((t + i) % X1E_AUDIO_RING_FRAMES);
-                    dst[0] = satAddS16(dst[0], tmp4[4u * i + 0u]);
-                    dst[1] = satAddS16(dst[1], tmp4[4u * i + 1u]);
-                    dst[2] = satAddS16(dst[2], tmp4[4u * i + 2u]);
-                    dst[3] = satAddS16(dst[3], tmp4[4u * i + 3u]);
-                }
-            } else {
-                /* 连接到旧内核时的 2ch 降级模式 */
-                x1e_dsp_process_2ch_fallback(&gDsp, src + 2u * done, n, g, tmp2);
-                for (UInt32 i = 0; i < n; ++i) {
-                    int16_t *dst = gOut + 2u * ((t + i) % X1E_AUDIO_RING_FRAMES);
-                    dst[0] = satAddS16(dst[0], tmp2[2u * i + 0u]);
-                    dst[1] = satAddS16(dst[1], tmp2[2u * i + 1u]);
+        /* 4. 将有效未提交片段 [writeStart, end) 以 Float32 线性无损累加进 Pre-DSP 混音母线 */
+        if (end <= gMixCommitPos) {
+            /* 迟到僵尸包（该窗口已送入 DSP 与内核）：直接丢弃，绝不回退或破坏现行音频流 */
+            diag->overlaps += 1u;
+            os_unfair_lock_unlock(&gOutMixLock);
+            return 0;
+        }
+
+        const uint64_t writeStart = (t < gMixCommitPos) ? gMixCommitPos : t;
+        const UInt32   skip       = (UInt32)(writeStart - t);
+        const UInt32   validN     = frames - skip;
+        if (skip > 0u) {
+            diag->overlaps += 1u;
+        }
+
+        /* 防护极端大跨度写入撑爆 65536 帧混音环 */
+        if (end - gMixCommitPos > kMixRingFrames) {
+            const uint64_t forceTarget = end - (kMixRingFrames / 2u);
+            if (forceTarget > gMixCommitPos) {
+                drainMixRingToKernelLocked(forceTarget, g, diag);
+            }
+        }
+
+        for (UInt32 i = 0; i < validN; ++i) {
+            const uint32_t idx = (uint32_t)(writeStart + i) & kMixRingMask;
+            gMixRing[2u * idx + 0u] += src[2u * (skip + i) + 0u];
+            gMixRing[2u * idx + 1u] += src[2u * (skip + i) + 1u];
+        }
+        if (end > gMixHighWater) {
+            gMixHighWater = end;
+        }
+
+        /* 5. 更新活跃输出客户端水位表并自动剔除 >120 ms 未活跃的挂起客户端 */
+        const uint64_t staleTicks = (gHostTicksPerFrame > 0.0)
+                                        ? (uint64_t)(gHostTicksPerFrame * kRate * 0.12)
+                                        : 2880000ULL;
+        int matched = -1;
+        int emptySlot = -1;
+        int oldestSlot = 0;
+        uint64_t oldestHost = UINT64_MAX;
+        for (int i = 0; i < (int)kMaxOutClients; ++i) {
+            if (gOutClients[i].active) {
+                if (gOutClients[i].client_id == client) {
+                    matched = i;
+                } else if (nowHost > gOutClients[i].last_host &&
+                           (nowHost - gOutClients[i].last_host) > staleTicks) {
+                    gOutClients[i].active = false;
                 }
             }
-            for (uint32_t c = 0; c < 4u; ++c) {
-                if (gDsp.ch_peak[c] > chPeak[c]) chPeak[c] = gDsp.ch_peak[c];
-                if (gDsp.ch_peak[c] > peak) peak = gDsp.ch_peak[c];
+            if (!gOutClients[i].active && emptySlot < 0) {
+                emptySlot = i;
             }
-            done += n;
-            t += n;
+            if (gOutClients[i].active && gOutClients[i].last_host < oldestHost) {
+                oldestHost = gOutClients[i].last_host;
+                oldestSlot = i;
+            }
+        }
+        const int slotIdx = (matched >= 0) ? matched : ((emptySlot >= 0) ? emptySlot : oldestSlot);
+        gOutClients[slotIdx].client_id   = client;
+        gOutClients[slotIdx].last_end    = end;
+        gOutClients[slotIdx].last_host   = nowHost;
+        gOutClients[slotIdx].last_frames = frames;
+        gOutClients[slotIdx].active      = true;
+
+        uint32_t activeCount  = 0u;
+        uint64_t minClientEnd = UINT64_MAX;
+        for (int i = 0; i < (int)kMaxOutClients; ++i) {
+            if (gOutClients[i].active) {
+                activeCount++;
+                if (gOutClients[i].last_end < minClientEnd) {
+                    minClientEnd = gOutClients[i].last_end;
+                }
+            }
         }
 
-        gHasLastOutTime = true;
-        gLastOutEndTime = t;
+        /* 6. 双保险单调提交水位计算：
+         *    - holdBack (32 ms, 仅在 lead>=4800 时启用)：为突发/并发客户端留出零延迟增量的汇聚窗；
+         *    - hardFloor (nowFrame + 80 ms)：领先内核 40 ms DMA 读前沿整整 40 ms，杜绝慢客户端拖致欠载。 */
+        const uint64_t holdBack  = (lead >= 4800ULL) ? 1536ULL : 0ULL;
+        const uint64_t minAhead  = (lead >= 4800ULL) ? 3840ULL : lead;
+        const uint64_t softCap   = (gMixHighWater > holdBack) ? (gMixHighWater - holdBack) : gMixCommitPos;
+        uint64_t       hardFloor = nowFrame + minAhead;
+        if (hardFloor > gMixHighWater) hardFloor = gMixHighWater;
 
-        const uint32_t pk = (uint32_t)(fminf(peak, 1.0f) * 32767.0f);
-        if (pk > diag->mix_peak) diag->mix_peak = pk;
-        diag->dsp_active       = gDsp.cfg.bypass ? 0u : (gOut4Ch ? 1u : 2u);
-        diag->dsp_preset_id    = gDsp.cfg.preset_id;
-        diag->dsp_cfg_gen      = gDsp.applied_gen;
-        diag->dsp_limiter_hits = gDsp.limiter_hits;
-        for (uint32_t c = 0; c < 4u; ++c) {
-            diag->dsp_ch_peak[c] = (uint32_t)(fminf(chPeak[c], 1.0f) * 32767.0f);
+        uint64_t commitTarget = gMixCommitPos;
+        if (activeCount >= 2u && minClientEnd != UINT64_MAX) {
+            commitTarget = (minClientEnd < softCap) ? minClientEnd : softCap;
+            if (commitTarget < hardFloor) commitTarget = hardFloor;
+        } else {
+            commitTarget = (softCap > hardFloor) ? softCap : hardFloor;
         }
-        diag->writes += 1;
+        if (commitTarget > gMixHighWater) commitTarget = gMixHighWater;
+        if (commitTarget < gMixCommitPos) commitTarget = gMixCommitPos;
+
+        if (commitTarget > gMixCommitPos) {
+            drainMixRingToKernelLocked(commitTarget, g, diag);
+        }
+
+        diag->writes += 1u;
         diag->frames_total += frames;
-        if (t > gControl->out_written) gControl->out_written = t;
-        gControl->out_written_host = mach_absolute_time();
+        os_unfair_lock_unlock(&gOutMixLock);
     } else if (op == kAudioServerPlugInIOOperationReadInput && stream == kInStream && gIn) {
         Float32 *dst = (Float32 *)mainBuf;
-        uint64_t t = (uint64_t)info->mInputTime.mSampleTime;
+        const Float64 stSample = info->mInputTime.mSampleTime;
+        if (!(stSample >= 0.0 && stSample < 4503599627370496.0)) {
+            memset(dst, 0, (size_t)frames * 2u * sizeof(*dst));
+            return 0;
+        }
+        uint64_t t = (uint64_t)stSample;
         const uint64_t written = __atomic_load_n(&gControl->in_written, __ATOMIC_ACQUIRE);
         if (t + frames > written) diag->in_misses += 1;
         /* 同步支持全局一键闭麦与前置增益（确保切换原始双麦时闭麦按钮依然 100% 有效） */

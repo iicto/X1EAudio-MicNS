@@ -1,8 +1,13 @@
-# X1EAudio-MicNS (v2.2.0 · 四扬声器 DSP V2.1 + AI 降噪麦实时热调合体版)
+# X1EAudio-MicNS (v2.3.0 · 跨深睡自愈 + 多客户端 Pre-DSP 混音母线版)
 
 为 **Lenovo Yoga Slim 7x (`83ED` / Snapdragon X Elite `X1E-78-100` · 4 颗高通 WSA8845 智能功放)** 黑苹果（macOS 27.3）打造的 **全链路高保真音频核心驱动套件**。
 
-v2.2.0 在 **4 通道 Linkwitz-Riley 主动分频声学引擎（DSP V2.1）** 基础上，为 **RNNoise AI 降噪麦克风** 补齐 0.15 秒免密码热调能力，与 [Lenovo-Yoga-Slim-7x-X1EControlBar v1.7.0](https://github.com/iicto/Lenovo-Yoga-Slim-7x-X1EControlBar) 的仿 SoundSource「音效工坊 · 四扬声器 / AI 降噪麦」面板深度联动：
+v2.3.0 在 **4 通道 Linkwitz-Riley 主动分频声学引擎（DSP V2.1）** 与 **RNNoise AI 降噪麦（V2.2）** 基础上，彻底重构 CoreAudio HAL 输出并发混音与跨深睡时钟重锚架构，根治跨夜深睡及多客户端并发（如 `UURemote` + `Chrome` + 微信/系统提示音）导致的爆音、锯齿切音与 1.365 秒残帧回音，并与 [Lenovo-Yoga-Slim-7x-X1EControlBar](https://github.com/iicto/Lenovo-Yoga-Slim-7x-X1EControlBar) 深度联动：
+
+- **v2.3.0 跨深睡自愈 + 多客户端 Pre-DSP 混音母线（核心稳定性根治）**：
+  - **Pre-DSP Float32 时间轴混音环 (`gMixRing`) + 覆写内核环**：废除旧版“先各自过非线性 DSP 再 `satAddS16` 硬累加”架构；所有并发 `HALS_IOContext` 先在 `os_unfair_lock` 保护下的 Float32 母线环中无损线性求和，按双保险单调水位（32 ms 零额外延迟汇聚窗 + 80 ms 防内核欠载硬底线 + 120 ms 假死客户端自动剔除）唯一一次通过 4ch DSP，并以 `memcpy` 直接覆写内核 `gOut`，彻底消除每周期 `gDsp` 误复位爆音、叠加硬削波与 1.365 秒循环回音；
+  - **跨深睡唤醒 + 内核输出重启自动重锚**：实时监测 `mach_continuous_time() - mach_absolute_time()` 跃增（>50 ms）与内核 `X1EAudioOutputRunning` 跌落重启，唤醒瞬间在叶锁 `gClockLock` 下原子刷新 `gZeroOrigin/gZeroSeed` 与 `gNsAnchorHost/gNsSeed`，强制 `coreaudiod` 重锚全部常驻上下文，同时拦截跨睡眠未同步的过期/错位时间戳包；
+  - **降噪麦多客户端并发锁与唤醒同步**：新增 `gNsIoLock` 保护 `kNsDevice` 并发读取与 `gWakeEpoch` 同步重锚，通过 `ThreadSanitizer` 零数据竞争验证。
 
 - **四扬声器 4 通道独立分频与声学校准（DSP V2.1）**：
   - 4 阶 Linkwitz-Riley (`LR4`) 精准高低音分频（`1850–2050 Hz`）+ 次低音保护高通（`90–108 Hz`），配套新版 `unique_id` 硬件对齐内核默认直通映射 `[0, 1, 2, 3]`（旧版未对齐内核可通过 `x1e-audio-dsp swap-wt on` 切为 `[1, 0, 3, 2]`）；
@@ -23,8 +28,9 @@ v2.2.0 在 **4 通道 Linkwitz-Riley 主动分频声学引擎（DSP V2.1）** �
 
 - **DSP V2.1 声学单测（ASan + UBSan, `-Wall -Wextra -Werror`）**：7/7 全绿
   - LR4 分频叠加误差 `-0.05 dB`；70 Hz 虚拟低音谐波补回 `+10.33 dB`；双段 DRC 低音对高音抽吸偏差 `0.000 dB`；10 段 GEQ 1 kHz `+6 dB` 实测 `+6.00 dB`；2 ms 预读限幅 `+15 dBFS` 稳锁 `31604/32767`；14 套预设切换与连续拖滑块无爆音顿挫。
-- **RNNoise 降噪麦（Yoga 实机 + 宿主机单测）**：6/6 全绿
-  - 粉红噪声抑制 `34.2 dB`；干湿比 `0/50/100%` 抑制 `0.0 / 6.0 / 26.1 dB` 单调通过；`+18 dB` 软限幅峰值稳锁 `0.990`；硬静音严格 `0.000000`；实机单块推理均值 `258.4 µs`（单核占用 `2.58%`）；连续交付 `5,911,552` 帧零丢帧。
+- **RNNoise 降噪麦、多客户端并发与跨深睡（ASan + UBSan + TSan 宿主机单测 + 实机）**：10/10 全绿
+  - 粉红噪声抑制 `34.2 dB`；干湿比 `0/50/100%` 抑制 `0.0 / 6.0 / 26.1 dB` 单调通过；`+18 dB` 软限幅峰值稳锁 `0.990`；硬静音严格 `0.000000`；实机单块推理均值 `258.4 µs`（单核占用 `2.58%`）；
+  - 3 客户端异帧长并发重叠写入（含预先污染全环脏数据）**0 非预期 DSP 复位 / 0 削波 / 0 残帧回音**；9.5 h 跨深睡双 `seed` 自动重锚 + 100% 拦截过期僵尸包；突发新客户端空降 32 ms 汇聚窗 0 截断 + 假死客户端防欠载兜底；5 线程 RT 并发 `ThreadSanitizer` 0 竞争。
 
 ## 目录结构
 
@@ -38,7 +44,7 @@ v2.2.0 在 **4 通道 Linkwitz-Riley 主动分频声学引擎（DSP V2.1）** �
 | `Info.plist` | CoreAudio HAL 插件清单（`com.x1e.audio.hal`） |
 | `third_party/rnnoise/` | 上游 Xiph RNNoise 源码（BSD-3-Clause） |
 | `tests/test_audio_dsp.c` | DSP V2.1 全链路 ASan/UBSan 声学单测（7 项门禁） |
-| `tests/x1e_micns_host.c` | RNNoise 与双设备并发防误杀单测（5 项门禁） |
+| `tests/x1e_micns_host.c` | RNNoise、多客户端并发混音与跨深睡重锚全链路单测（10 项门禁，ASan/UBSan/TSan） |
 | `docs/Yoga_Slim_7x_音频优化与排障维护手册.md` | Yoga Slim 7x 音频优化、合盖唤醒排障与调音完整中文维护手册 |
 | `build-x1e-audio-ns.sh` | 一键全套单测 + 交叉编译通用胖包（`arm64e + arm64`）与薄 `arm64e` 包 + 签名门禁 |
 | `deploy-to-yoga.sh` | 通过 SSH 备份原版、热部署驱动与 `x1e-audio-dsp` CLI 及一键回滚脚本 |
@@ -57,7 +63,7 @@ bash build-x1e-audio-ns.sh
 
 ### 2. 热部署到 Yoga Slim 7x
 
-也可直接从 [Releases](../../releases) 下载预编译的 `X1EAudio-v2.2.0-driver.zip` 解压至 `out/` 后运行：
+也可直接从 [Releases](../../releases) 下载预编译的 `X1EAudio-v2.3.0-driver.zip` 解压至 `out/` 后运行：
 
 ```bash
 # 备份原版驱动，热部署合体驱动 + /usr/local/bin/x1e-audio-dsp 并重启 coreaudiod

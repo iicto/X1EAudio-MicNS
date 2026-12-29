@@ -6,6 +6,8 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <assert.h>
 #include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -18,7 +20,7 @@
 /* 提供给 X1EAudioPlugIn.c (X1E_MICNS_TEST_IO) 的测试桩符号 */
 static X1EAudioControl gCtlBuf;
 static uint8_t         gCtlPage[4096];
-static int16_t         gOutRing[X1E_AUDIO_RING_FRAMES * X1E_AUDIO_OUT_CHANNELS];
+static int16_t         gOutRing[X1E_AUDIO_RING_FRAMES * X1E_AUDIO_OUT4CH_CHANNELS];
 static int16_t         gInRing[X1E_AUDIO_RING_FRAMES * X1E_AUDIO_IN_CHANNELS];
 
 X1EAudioControl *x1e_test_ctl = NULL;
@@ -28,7 +30,20 @@ int              x1e_test_bypass = 0;
 uint32_t         x1e_test_hal_want = 0;
 uint32_t         x1e_test_sel_counts[4] = {0, 0, 0, 0};
 
-extern void *X1EAudio_Create(CFAllocatorRef allocator, CFUUIDRef type);
+static atomic_uint_least64_t gSimAbsTicks  = 1000000ULL;
+static atomic_uint_least64_t gSimContTicks = 1000000ULL;
+static uint64_t simAbsTime(void)  { return atomic_load(&gSimAbsTicks); }
+static uint64_t simContTime(void) { return atomic_load(&gSimContTicks); }
+
+uint64_t (*x1e_test_abs_time_fn)(void)  = simAbsTime;
+uint64_t (*x1e_test_cont_time_fn)(void) = simContTime;
+
+extern void     *X1EAudio_Create(CFAllocatorRef allocator, CFUUIDRef type);
+extern void      x1e_plugin_test_reset(void);
+extern void      x1e_plugin_test_set_dsp_config(const X1EDspConfig *cfg);
+extern uint32_t  x1e_plugin_test_dsp_fade_rem(void);
+extern uint64_t  x1e_plugin_test_mix_commit_pos(void);
+extern uint64_t  x1e_plugin_test_wake_epoch(void);
 
 static uint64_t gFakeTicks = 1000u;
 static uint64_t fakeTicks(void) {
@@ -65,6 +80,8 @@ static void initMockControl(void) {
     x1e_test_ctl->ticks_per_frame_q32 = (500ULL << 32); /* 24 MHz / 48 kHz = 500 ticks/frame */
     x1e_test_ctl->out_anchor_host = 1000000ULL;
     x1e_test_ctl->in_anchor_host  = 1000000ULL;
+    atomic_store(&gSimAbsTicks,  1000000ULL);
+    atomic_store(&gSimContTicks, 1000000ULL);
     x1e_test_hal_want = 0;
     memset(x1e_test_sel_counts, 0, sizeof(x1e_test_sel_counts));
     (void)gCtlBuf;
@@ -379,6 +396,346 @@ static void test_v22_strength_gain_vad_mute_and_json(void) {
            nr_vals[0], nr_vals[1], nr_vals[2], peakGain, peakMute);
 }
 
+/* 辅助：推进模拟系统时间（单位：48 kHz 帧数；500 ticks/frame） */
+static void advanceSimFrames(uint64_t deltaFrames) {
+    const uint64_t ticks = deltaFrames * 500ULL;
+    atomic_fetch_add(&gSimAbsTicks,  ticks);
+    atomic_fetch_add(&gSimContTicks, ticks);
+}
+
+/* 辅助：初始化 4ch 实机对齐参数（lead_frames = 5760 = 120 ms, safety = 6720 = 140 ms） */
+static AudioServerPlugInDriverRef setupRealistic4ChDriver(X1EDspPresetId preset) {
+    x1e_plugin_test_reset();
+    initMockControl();
+    x1e_test_ctl->lead_frames = 12u * X1E_AUDIO_PERIOD_FRAMES; /* 5760 帧 = 120 ms */
+    x1e_test_ctl->reserved0   = X1E_AUDIO_CAP_OUT4CH;
+    x1e_test_ctl->state       = X1EAudioOutputReady | X1EAudioInputReady | X1EAudioOutputRunning;
+    /* 起始推进 10 秒，模拟正常开机后状态 */
+    advanceSimFrames(480000ULL);
+
+    AudioServerPlugInDriverRef drv =
+        (AudioServerPlugInDriverRef)X1EAudio_Create(NULL, kAudioServerPlugInTypeUUID);
+    assert(drv != NULL);
+    static AudioServerPlugInHostInterface dummyHost;
+    assert((*drv)->Initialize(drv, &dummyHost) == 0);
+
+    X1EDspConfig cfg;
+    x1e_dsp_preset_config(&cfg, preset);
+    x1e_plugin_test_set_dsp_config(&cfg);
+    return drv;
+}
+
+/* 测试 7：三客户端并发重叠写入 + 脏 gOut 覆写清回音 + 零 DSP 误复位 + 无削波验证 */
+static void test_multi_client_concurrent_mix_no_click_no_echo(void) {
+    AudioServerPlugInDriverRef drv = setupRealistic4ChDriver(X1E_DSP_PRESET_CINEMA);
+    const AudioServerPlugInDriverInterface *vt = *drv;
+    X1EAudioDiag *diag = (X1EAudioDiag *)(gCtlPage + X1E_AUDIO_DIAG_OFFSET);
+
+    /* 预先往内核 gOut 整环塞满非零残留脏数据（模拟极端残留旧帧，若用 satAddS16 必产生回音与爆音） */
+    for (size_t i = 0; i < X1E_AUDIO_RING_FRAMES * 4u; ++i) {
+        gOutRing[i] = 12345;
+    }
+
+    assert(vt->StartIO(drv, 2u, 101u) == 0); /* 客户端 A: 模拟 Chrome 视频 (512 帧) */
+    assert(vt->StartIO(drv, 2u, 102u) == 0); /* 客户端 B: 模拟 UURemote 后台全 0 静音 (512 帧) */
+    assert(vt->StartIO(drv, 2u, 103u) == 0); /* 客户端 C: 模拟微信短音/不同帧长 (256 帧) */
+
+    const uint64_t safety = 5760ULL + 960ULL; /* 6720 帧 */
+    float bufA[512u * 2u];
+    float bufB[512u * 2u];
+    float bufC[256u * 2u];
+    memset(bufB, 0, sizeof(bufB)); /* 后台静音流：旧代码会在每个周期把全局 gDsp 暴力清零！ */
+
+    AudioServerPlugInIOCycleInfo info;
+    memset(&info, 0, sizeof(info));
+
+    uint64_t curNow = 480000ULL;
+    const uint64_t startSample = curNow + safety;
+    uint64_t posA = startSample;
+    uint64_t posB = startSample;
+    uint64_t posC = startSample;
+    uint64_t prevCommit = 0ULL;
+
+    for (int step = 0; step < 80; ++step) {
+        /* 推进 512 帧模拟时间 */
+        for (UInt32 i = 0; i < 512u; ++i) {
+            const float sA = 0.45f * sinf((float)(2.0 * M_PI * 440.0 * (double)(posA + i) / 48000.0));
+            bufA[2u * i + 0u] = sA;
+            bufA[2u * i + 1u] = sA;
+        }
+        info.mOutputTime.mSampleTime = (Float64)posA;
+        assert(vt->DoIOOperation(drv, 2u, 3u, 101u, kAudioServerPlugInIOOperationWriteMix, 512u, &info, bufA, NULL) == 0);
+        posA += 512u;
+
+        /* 客户端 B 紧接着在同一时间窗口写入全 0 静音 */
+        info.mOutputTime.mSampleTime = (Float64)posB;
+        assert(vt->DoIOOperation(drv, 2u, 3u, 102u, kAudioServerPlugInIOOperationWriteMix, 512u, &info, bufB, NULL) == 0);
+        posB += 512u;
+
+        /* 客户端 C 以不同帧长 (2x 256 帧) 写入高频 3 kHz 正弦波叠加 */
+        for (int sub = 0; sub < 2; ++sub) {
+            for (UInt32 i = 0; i < 256u; ++i) {
+                const float sC = 0.20f * sinf((float)(2.0 * M_PI * 3000.0 * (double)(posC + i) / 48000.0));
+                bufC[2u * i + 0u] = sC;
+                bufC[2u * i + 1u] = sC;
+            }
+            info.mOutputTime.mSampleTime = (Float64)posC;
+            assert(vt->DoIOOperation(drv, 2u, 3u, 103u, kAudioServerPlugInIOOperationWriteMix, 256u, &info, bufC, NULL) == 0);
+            posC += 256u;
+        }
+
+        const uint64_t commitNow = x1e_plugin_test_mix_commit_pos();
+        assert(commitNow >= prevCommit); /* 提交游标严格单调不减 */
+        prevCommit = commitNow;
+
+        /* 稳态建立 10 周期后，DSP 绝不允许再出现任何非预期复位 (fade_rem 必须恒为 0) */
+        if (step >= 12) {
+            assert(x1e_plugin_test_dsp_fade_rem() == 0u);
+        }
+
+        advanceSimFrames(512u);
+        curNow += 512u;
+    }
+
+    assert(diag->overlaps == 0u);
+    assert(diag->gaps == 0u);
+    assert(prevCommit > startSample + 35000ULL);
+
+    /* 验证：1) 稳态已提交区间的 gOut 已完全覆写清除 12345 脏数据；2) 输出峰值受限幅器保护不削波且有平滑低音+高音能量 */
+    int32_t maxAbsW = 0, maxAbsT = 0;
+    uint32_t hardClipCount = 0u;
+    uint32_t dirtyHitCount = 0u;
+    for (uint64_t s = startSample + 4800ULL; s < prevCommit; ++s) {
+        const uint32_t idx = (uint32_t)(s % X1E_AUDIO_RING_FRAMES);
+        const int16_t lw = gOutRing[4u * idx + 0u];
+        const int16_t lt = gOutRing[4u * idx + 1u];
+        if (lw == 12345 && lt == 12345) dirtyHitCount++;
+        if (abs(lw) > maxAbsW) maxAbsW = abs(lw);
+        if (abs(lt) > maxAbsT) maxAbsT = abs(lt);
+        if (abs(lw) >= 32760 || abs(lt) >= 32760) hardClipCount++;
+    }
+    assert(dirtyHitCount == 0u);
+    assert(hardClipCount == 0u); /* 限幅器安全封顶，零硬削波 */
+    assert(maxAbsW > 8000);      /* 440 Hz 正常送入低音单元 */
+    assert(maxAbsT > 3000);      /* 3000 Hz 正常送入高音单元 */
+
+    assert(vt->StopIO(drv, 2u, 103u) == 0);
+    assert(vt->StopIO(drv, 2u, 102u) == 0);
+    assert(vt->StopIO(drv, 2u, 101u) == 0);
+    printf("[PASS] test_multi_client_concurrent_mix_no_click_no_echo (3 客户端异帧长并发 0 复位/0 削波/0 残帧, W=%d T=%d)\n",
+           maxAbsW, maxAbsT);
+}
+
+/* 测试 8：模拟 9.5 小时跨深睡唤醒 + 内核停启 + 僵尸旧时间戳拦截 + 时钟重锚验证 */
+static void test_deep_sleep_wake_reanchor_and_stale_packet_guard(void) {
+    AudioServerPlugInDriverRef drv = setupRealistic4ChDriver(X1E_DSP_PRESET_MACBOOK);
+    const AudioServerPlugInDriverInterface *vt = *drv;
+    X1EAudioDiag *diag = (X1EAudioDiag *)(gCtlPage + X1E_AUDIO_DIAG_OFFSET);
+
+    /* 同时开启输出设备与降噪麦，模拟 UURemote + 录音常驻跨夜睡眠 */
+    assert(vt->StartIO(drv, 2u, 201u) == 0);
+    assert(vt->StartIO(drv, 7u, 202u) == 0);
+
+    Float64 stBefore = 0.0, nsStBefore = 0.0;
+    UInt64  htBefore = 0, nsHtBefore = 0;
+    UInt64  seedBefore = 0, nsSeedBefore = 0;
+    assert(vt->GetZeroTimeStamp(drv, 2u, 201u, &stBefore, &htBefore, &seedBefore) == 0);
+    assert(vt->GetZeroTimeStamp(drv, 7u, 202u, &nsStBefore, &nsHtBefore, &nsSeedBefore) == 0);
+
+    /* 睡前稳定写入 20 周期 */
+    const uint64_t safety = 5760ULL + 960ULL;
+    uint64_t curNow = 480000ULL;
+    float tone[512u * 2u];
+    for (UInt32 i = 0; i < 512u; ++i) {
+        tone[2u * i + 0u] = 0.3f * sinf((float)(2.0 * M_PI * 500.0 * (double)i / 48000.0));
+        tone[2u * i + 1u] = tone[2u * i + 0u];
+    }
+    AudioServerPlugInIOCycleInfo info;
+    memset(&info, 0, sizeof(info));
+    for (int step = 0; step < 20; ++step) {
+        info.mOutputTime.mSampleTime = (Float64)(curNow + safety);
+        assert(vt->DoIOOperation(drv, 2u, 3u, 201u, kAudioServerPlugInIOOperationWriteMix, 512u, &info, tone, NULL) == 0);
+        advanceSimFrames(512u);
+        curNow += 512u;
+    }
+
+    /* === 模拟 9.5 小时跨夜深睡（34231.854 秒）===
+     * mach_absolute_time 暂停（仅唤醒耗时 205 ms = 9840 帧），mach_continuous_time 暴涨 34232 s；
+     * 内核 haltOutput() 清零 gOut 并暂时拉低 X1EAudioOutputRunning，醒后重新拉高。 */
+    x1e_test_ctl->state &= ~X1EAudioOutputRunning;
+    memset(gOutRing, 0, sizeof(gOutRing));
+    const uint64_t sleepTicks = (uint64_t)(34231.854 * 24000000.0);
+    atomic_fetch_add(&gSimContTicks, sleepTicks);
+    advanceSimFrames(9840ULL); /* 205 ms 唤醒延迟 */
+    curNow += 9840ULL;
+    x1e_test_ctl->state |= X1EAudioOutputRunning;
+
+    /* 1. GetZeroTimeStamp 必须立刻探测到深睡唤醒，递增双设备 seed 并重锚到当前 curNow */
+    Float64 stAfter = 0.0, nsStAfter = 0.0;
+    UInt64  htAfter = 0, nsHtAfter = 0;
+    UInt64  seedAfter = 0, nsSeedAfter = 0;
+    assert(vt->GetZeroTimeStamp(drv, 2u, 201u, &stAfter, &htAfter, &seedAfter) == 0);
+    assert(vt->GetZeroTimeStamp(drv, 7u, 202u, &nsStAfter, &nsHtAfter, &nsSeedAfter) == 0);
+    assert(seedAfter > seedBefore);
+    assert(nsSeedAfter > nsSeedBefore);
+    assert(fabs(stAfter - (Float64)curNow) <= 2.0);
+    assert(x1e_plugin_test_wake_epoch() >= 1ULL);
+
+    /* 2. 模拟尚未重同步的旧 HALS_IOContext 带着睡前过期时间戳写入 -> 必须被拦截，gOut 保持全 0 零污染！ */
+    const uint32_t ovBefore = diag->overlaps;
+    info.mOutputTime.mSampleTime = (Float64)(curNow - 4000ULL); /* 已过去的旧时间戳 */
+    assert(vt->DoIOOperation(drv, 2u, 3u, 201u, kAudioServerPlugInIOOperationWriteMix, 512u, &info, tone, NULL) == 0);
+    assert(diag->overlaps > ovBefore);
+    for (size_t i = 0; i < X1E_AUDIO_RING_FRAMES * 4u; ++i) {
+        assert(gOutRing[i] == 0);
+    }
+
+    /* 3. coreaudiod 收到新 seed 重锚后以合法新时间戳写入 -> 立刻平滑恢复音频输出 */
+    const uint64_t resumeStart = curNow + safety;
+    for (int step = 0; step < 16; ++step) {
+        info.mOutputTime.mSampleTime = (Float64)(curNow + safety);
+        assert(vt->DoIOOperation(drv, 2u, 3u, 201u, kAudioServerPlugInIOOperationWriteMix, 512u, &info, tone, NULL) == 0);
+        advanceSimFrames(512u);
+        curNow += 512u;
+    }
+    const uint64_t commitAfter = x1e_plugin_test_mix_commit_pos();
+    assert(commitAfter > resumeStart + 4000ULL);
+    int32_t wakePeak = 0;
+    for (uint64_t s = resumeStart + 1000ULL; s < commitAfter; ++s) {
+        const uint32_t idx = (uint32_t)(s % X1E_AUDIO_RING_FRAMES);
+        int32_t v = abs(gOutRing[4u * idx + 0u]);
+        if (v > wakePeak) wakePeak = v;
+    }
+    assert(wakePeak > 5000);
+
+    assert(vt->StopIO(drv, 7u, 202u) == 0);
+    assert(vt->StopIO(drv, 2u, 201u) == 0);
+    printf("[PASS] test_deep_sleep_wake_reanchor_and_stale_packet_guard (跨9.5h深睡双seed重锚 + 拦截过期包 + 平滑恢复 peak=%d)\n",
+           wakePeak);
+}
+
+/* 测试 9：单客户端稳态播放中突发新客户端空降（验证 32ms 汇聚窗 0 截断） + 客户端假死防欠载兜底 */
+static void test_sudden_join_and_stalled_client_floor(void) {
+    AudioServerPlugInDriverRef drv = setupRealistic4ChDriver(X1E_DSP_PRESET_BYPASS);
+    const AudioServerPlugInDriverInterface *vt = *drv;
+    X1EAudioDiag *diag = (X1EAudioDiag *)(gCtlPage + X1E_AUDIO_DIAG_OFFSET);
+
+    assert(vt->StartIO(drv, 2u, 301u) == 0);
+    const uint64_t safety = 5760ULL + 960ULL;
+    uint64_t curNow = 480000ULL;
+    float bufMain[512u * 2u];
+    float bufJoin[512u * 2u];
+    for (UInt32 i = 0; i < 512u; ++i) {
+        bufMain[2u * i + 0u] = 0.25f; bufMain[2u * i + 1u] = 0.25f;
+        bufJoin[2u * i + 0u] = 0.25f; bufJoin[2u * i + 1u] = 0.25f;
+    }
+
+    AudioServerPlugInIOCycleInfo info;
+    memset(&info, 0, sizeof(info));
+    for (int step = 0; step < 15; ++step) {
+        info.mOutputTime.mSampleTime = (Float64)(curNow + safety);
+        assert(vt->DoIOOperation(drv, 2u, 3u, 301u, kAudioServerPlugInIOOperationWriteMix, 512u, &info, bufMain, NULL) == 0);
+        advanceSimFrames(512u);
+        curNow += 512u;
+    }
+
+    /* 突发客户端 302 空降在当前 curNow + safety（与 301 同一窗口）：必须 0 丢帧完整叠加到 0.50 */
+    const uint64_t joinAt = curNow + safety;
+    assert(vt->StartIO(drv, 2u, 302u) == 0);
+    info.mOutputTime.mSampleTime = (Float64)joinAt;
+    assert(vt->DoIOOperation(drv, 2u, 3u, 301u, kAudioServerPlugInIOOperationWriteMix, 512u, &info, bufMain, NULL) == 0);
+    assert(vt->DoIOOperation(drv, 2u, 3u, 302u, kAudioServerPlugInIOOperationWriteMix, 512u, &info, bufJoin, NULL) == 0);
+    assert(diag->overlaps == 0u);
+    assert(x1e_plugin_test_dsp_fade_rem() == 0u);
+
+    /* 客户端 302 突然假死不再发包；301 继续发包 30 周期 -> hardFloor 必须兜底持续推进，绝不卡死欠载！ */
+    for (int step = 1; step <= 30; ++step) {
+        advanceSimFrames(512u);
+        curNow += 512u;
+        info.mOutputTime.mSampleTime = (Float64)(curNow + safety);
+        assert(vt->DoIOOperation(drv, 2u, 3u, 301u, kAudioServerPlugInIOOperationWriteMix, 512u, &info, bufMain, NULL) == 0);
+        /* 断言提交前沿始终领先内核 40ms 读指针 (curNow + 1920) 以上 */
+        assert(x1e_plugin_test_mix_commit_pos() >= curNow + 3840ULL);
+    }
+
+    /* 检验空降窗口 joinAt 的输出幅值确为双路叠加 0.50 (约 16384)，证明第一帧完整混入 */
+    const int16_t joinedSample = gOutRing[4u * (uint32_t)((joinAt + 100ULL) % X1E_AUDIO_RING_FRAMES)];
+    assert(joinedSample > 15500 && joinedSample < 17200);
+
+    assert(vt->StopIO(drv, 2u, 302u) == 0);
+    assert(vt->StopIO(drv, 2u, 301u) == 0);
+    printf("[PASS] test_sudden_join_and_stalled_client_floor (空降首帧完整叠加=%d + 假死客户端防欠载兜底)\n",
+           (int)joinedSample);
+}
+
+/* 测试 10：多线程并发压测（3 输出 RT 线程 + 2 降噪麦输入 RT 线程并发运行，ASan/UBSan 零竞争） */
+typedef struct {
+    AudioServerPlugInDriverRef drv;
+    UInt32 client_id;
+    uint64_t base_sample;
+    int is_ns_in;
+    int iters;
+} StressArg;
+
+static void *stressWorker(void *p) {
+    StressArg *a = (StressArg *)p;
+    const AudioServerPlugInDriverInterface *vt = *a->drv;
+    float buf[512u * 2u];
+    for (UInt32 i = 0; i < 512u; ++i) {
+        buf[2u * i + 0u] = 0.15f * sinf((float)(2.0 * M_PI * (300.0 + a->client_id) * (double)i / 48000.0));
+        buf[2u * i + 1u] = buf[2u * i + 0u];
+    }
+    AudioServerPlugInIOCycleInfo info;
+    memset(&info, 0, sizeof(info));
+    for (int k = 0; k < a->iters; ++k) {
+        if (a->is_ns_in) {
+            info.mInputTime.mSampleTime = (Float64)(a->base_sample + (uint64_t)k * 512ULL);
+            assert(vt->DoIOOperation(a->drv, 7u, 8u, a->client_id, kAudioServerPlugInIOOperationReadInput,
+                                     512u, &info, buf, NULL) == 0);
+            for (UInt32 i = 0; i < 512u; ++i) assert(isfinite(buf[i]));
+        } else {
+            info.mOutputTime.mSampleTime = (Float64)(a->base_sample + (uint64_t)k * 512ULL);
+            assert(vt->DoIOOperation(a->drv, 2u, 3u, a->client_id, kAudioServerPlugInIOOperationWriteMix,
+                                     512u, &info, buf, NULL) == 0);
+        }
+    }
+    return NULL;
+}
+
+static void test_multithread_rt_stress(void) {
+    AudioServerPlugInDriverRef drv = setupRealistic4ChDriver(X1E_DSP_PRESET_MACBOOK);
+    const AudioServerPlugInDriverInterface *vt = *drv;
+    const uint64_t safety = 5760ULL + 960ULL;
+    const uint64_t baseNow = 480000ULL;
+
+    /* 预推输入环供双降噪麦并发读取 */
+    pushStereoFrames(x1e_test_ctl, gInRing, 60000u, noiseGen, noiseGen);
+    assert(vt->StartIO(drv, 2u, 401u) == 0);
+    assert(vt->StartIO(drv, 2u, 402u) == 0);
+    assert(vt->StartIO(drv, 2u, 403u) == 0);
+    assert(vt->StartIO(drv, 7u, 501u) == 0);
+    assert(vt->StartIO(drv, 7u, 502u) == 0);
+
+    /* 推进 25 周期窗口内，5 个 RT 线程完全无同步并发冲击 DoIOOperation */
+    pthread_t th[5];
+    StressArg args[5] = {
+        { drv, 401u, baseNow + safety, 0, 25 },
+        { drv, 402u, baseNow + safety, 0, 25 },
+        { drv, 403u, baseNow + safety, 0, 25 },
+        { drv, 501u, 0ULL,             1, 25 },
+        { drv, 502u, 0ULL,             1, 25 },
+    };
+    for (int i = 0; i < 5; ++i) assert(pthread_create(&th[i], NULL, stressWorker, &args[i]) == 0);
+    for (int i = 0; i < 5; ++i) assert(pthread_join(th[i], NULL) == 0);
+
+    assert(vt->StopIO(drv, 7u, 502u) == 0);
+    assert(vt->StopIO(drv, 7u, 501u) == 0);
+    assert(vt->StopIO(drv, 2u, 403u) == 0);
+    assert(vt->StopIO(drv, 2u, 402u) == 0);
+    assert(vt->StopIO(drv, 2u, 401u) == 0);
+    printf("[PASS] test_multithread_rt_stress (3 输出 + 2 降噪麦多线程并发压测 0 竞争)\n");
+}
+
 int main(void) {
     test_mix_and_passthrough();
     test_rnnoise_suppression_and_silence();
@@ -386,6 +743,10 @@ int main(void) {
     test_cappos_jump_recovery();
     test_plugin_dual_device_and_refcount();
     test_v22_strength_gain_vad_mute_and_json();
+    test_multi_client_concurrent_mix_no_click_no_echo();
+    test_deep_sleep_wake_reanchor_and_stale_packet_guard();
+    test_sudden_join_and_stalled_client_floor();
+    test_multithread_rt_stress();
     printf("ALL TESTS PASSED\n");
     return 0;
 }

@@ -27,11 +27,11 @@ $CC "${OURS[@]}" -fsanitize=address,undefined -fno-omit-frame-pointer \
   -o "$TEST_DIR/test_audio_dsp"
 "$TEST_DIR/test_audio_dsp"
 
-echo "==> [2/5] 编译并运行宿主机 RNNoise 与双设备并发单测"
+echo "==> [2/5] 编译并运行宿主机 RNNoise、多客户端并发与跨深睡单测 (ASan + UBSan)"
 for f in "${RN_SRCS[@]}"; do
   $CC "${RFLAGS[@]}" -c "$RN_DIR/src/$f.c" -o "$TEST_DIR/rn-$f.o"
 done
-$CC "${OURS[@]}" -Wno-null-dereference -DX1E_MICNS_TEST_IO \
+$CC "${OURS[@]}" -fsanitize=address,undefined -fno-omit-frame-pointer -Wno-null-dereference -DX1E_MICNS_TEST_IO \
   "$ROOT/tests/x1e_micns_host.c" \
   "$ROOT/X1EAudioPlugIn.c" \
   "$ROOT/X1EAudioDsp.c" \
